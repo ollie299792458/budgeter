@@ -4,6 +4,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { IncomingMessage } from 'node:http';
 import { GoogleGenAI } from '@google/genai';
+import {
+  captureScreenshotBase64,
+  confirmSnoopJob,
+  dumpUiXml,
+  extractVisibleLabels,
+  listDevices,
+  prepareSnoopJob,
+  resolveAdbBinary,
+} from './scripts/lib/snoopAdb.mjs';
 
 function readJsonBody<T>(req: IncomingMessage): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -208,6 +217,131 @@ Rules:
           res.end(
             JSON.stringify({
               error: err instanceof Error ? err.message : 'Gemini request failed',
+            }),
+          );
+        }
+      });
+
+      // Dev-only ADB endpoints for Snoop Sync on Android emulator / device
+      server.middlewares.use('/api/adb/status', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        try {
+          const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+          const customAdb = url.searchParams.get('adbPath') ?? undefined;
+          const adbPath = resolveAdbBinary(customAdb);
+          const devices = await listDevices(adbPath);
+          const emulatorOnline = devices.some((d) => d.state === 'device');
+          res.end(JSON.stringify({ adbPath, devices, emulatorOnline }));
+        } catch (err) {
+          res.statusCode = 200;
+          res.end(
+            JSON.stringify({
+              adbPath: resolveAdbBinary(),
+              devices: [],
+              emulatorOnline: false,
+              error: err instanceof Error ? err.message : 'Could not run adb',
+            }),
+          );
+        }
+      });
+
+      server.middlewares.use('/api/adb/inspect', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        if (req.method !== 'POST') {
+          res.statusCode = 405;
+          res.end(JSON.stringify({ error: 'Method not allowed' }));
+          return;
+        }
+        try {
+          const body = await readJsonBody<{ adbPath?: string; serial?: string }>(req);
+          const adbPath = resolveAdbBinary(body.adbPath);
+          const serial = body.serial?.trim() || 'emulator-5554';
+          const nodes = await dumpUiXml(adbPath, serial);
+          const screenshotBase64 = await captureScreenshotBase64(adbPath, serial);
+          res.end(
+            JSON.stringify({
+              ok: true,
+              nodeCount: nodes.length,
+              visibleLabels: extractVisibleLabels(nodes, 40),
+              screenshotBase64,
+            }),
+          );
+        } catch (err) {
+          res.statusCode = 500;
+          res.end(
+            JSON.stringify({
+              ok: false,
+              error: err instanceof Error ? err.message : 'Failed to inspect device screen',
+            }),
+          );
+        }
+      });
+
+      server.middlewares.use('/api/adb/prepare-job', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        if (req.method !== 'POST') {
+          res.statusCode = 405;
+          res.end(JSON.stringify({ error: 'Method not allowed' }));
+          return;
+        }
+        try {
+          const body = await readJsonBody<{
+            adbPath?: string;
+            serial?: string;
+            mode?: string;
+            job: {
+              merchant: string;
+              sampleAmount: number;
+              fromCategory: string;
+              toCategory: string;
+              scope: string;
+              txIds: string[];
+            };
+          }>(req);
+          const adbPath = resolveAdbBinary(body.adbPath);
+          const serial = body.serial?.trim() || 'emulator-5554';
+          const result = await prepareSnoopJob(adbPath, serial, body.job, body.mode ?? 'review');
+          res.end(JSON.stringify(result));
+        } catch (err) {
+          res.statusCode = 500;
+          res.end(
+            JSON.stringify({
+              ok: false,
+              stage: 'error',
+              message: err instanceof Error ? err.message : 'Failed to prepare Snoop job',
+              targetNode: null,
+              screenshotBase64: null,
+              visibleLabels: [],
+            }),
+          );
+        }
+      });
+
+      server.middlewares.use('/api/adb/confirm-job', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        if (req.method !== 'POST') {
+          res.statusCode = 405;
+          res.end(JSON.stringify({ error: 'Method not allowed' }));
+          return;
+        }
+        try {
+          const body = await readJsonBody<{
+            adbPath?: string;
+            serial?: string;
+            job: { merchant: string; toCategory: string; scope: string };
+            targetBounds?: { cx: number; cy: number };
+          }>(req);
+          const adbPath = resolveAdbBinary(body.adbPath);
+          const serial = body.serial?.trim() || 'emulator-5554';
+          const result = await confirmSnoopJob(adbPath, serial, body.job, body.targetBounds);
+          res.end(JSON.stringify(result));
+        } catch (err) {
+          res.statusCode = 500;
+          res.end(
+            JSON.stringify({
+              ok: false,
+              message: err instanceof Error ? err.message : 'Failed to confirm Snoop job',
+              screenshotBase64: null,
             }),
           );
         }

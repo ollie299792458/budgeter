@@ -5,6 +5,7 @@ import {
   Download,
   KeyRound,
   RotateCcw,
+  Smartphone,
   Sparkles,
   Square,
   Wand2,
@@ -26,6 +27,7 @@ interface CategoryFixerPanelProps {
   onApplyOverride: (txId: string, category: string) => void;
   onApplyBatchOverrides: (batch: Record<string, string>) => void;
   onResetOverrides: () => void;
+  onOpenSnoopSync?: () => void;
   privacy: boolean;
 }
 
@@ -40,6 +42,7 @@ export function CategoryFixerPanel({
   onApplyOverride,
   onApplyBatchOverrides,
   onResetOverrides,
+  onOpenSnoopSync,
   privacy,
 }: CategoryFixerPanelProps) {
   const [selectedMonth, setSelectedMonth] = useState<string>('ALL');
@@ -466,6 +469,16 @@ export function CategoryFixerPanel({
               <Download className="h-3.5 w-3.5" />
               Export Cleaned CSV
             </button>
+
+            {overrideCount > 0 && onOpenSnoopSync && (
+              <button
+                onClick={onOpenSnoopSync}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white shadow-sm hover:bg-slate-800 dark:bg-slate-100 dark:text-slate-950 dark:hover:bg-slate-200"
+              >
+                <Smartphone className="h-3.5 w-3.5" />
+                Sync to Snoop ({overrideCount})
+              </button>
+            )}
 
             {overrideCount > 0 && (
               <button

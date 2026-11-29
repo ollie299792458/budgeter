@@ -6,6 +6,7 @@ import {
   GitFork,
   LayoutDashboard,
   ListFilter,
+  Smartphone,
   Sparkles,
   Store,
   Upload,
@@ -26,7 +27,14 @@ import {
   resolveGranularity,
 } from './data/analytics';
 import { applyCategoryOverrides } from './data/fixer';
-import type { FilterState, NavTab, TimeGranularity, Transaction } from './types';
+import { buildSyncQueueFromOverrides } from './data/snoopSync';
+import type {
+  FilterState,
+  NavTab,
+  SnoopJobMeta,
+  TimeGranularity,
+  Transaction,
+} from './types';
 import { FilterBar } from './components/FilterBar';
 import { KpiStrip } from './components/KpiStrip';
 import { CashflowChart } from './components/charts/CashflowChart';
@@ -38,6 +46,7 @@ import { MerchantScatterChart } from './components/charts/MerchantScatterChart';
 import { AccountsChart } from './components/charts/AccountsChart';
 import { RecurringPanel } from './components/RecurringPanel';
 import { CategoryFixerPanel } from './components/CategoryFixerPanel';
+import { SnoopSyncPanel } from './components/SnoopSyncPanel';
 import { MonzoPotsPanel } from './components/MonzoPotsPanel';
 import { TransactionTable } from './components/TransactionTable';
 import { formatCurrency, getCategoryColor } from './utils/format';
@@ -61,11 +70,16 @@ const TABS: { id: NavTab; label: string; icon: typeof LayoutDashboard }[] = [
   { id: 'merchants', label: 'Merchants & Subscriptions', icon: Store },
   { id: 'accounts', label: 'Accounts & Cards', icon: CreditCard },
   { id: 'fixer', label: 'Category Fixer', icon: Sparkles },
+  { id: 'snoop-sync', label: 'Snoop Sync', icon: Smartphone },
   { id: 'transactions', label: 'Transactions', icon: ListFilter },
 ];
 
 const OVERRIDES_STORAGE_KEY = 'budgeter.categoryOverrides.v1';
 const POT_ALIASES_STORAGE_KEY = 'budgeter.potAliases.v1';
+const SNOOP_SYNC_META_KEY = 'budgeter.snoopSyncMeta.v1';
+const ADB_PATH_STORAGE_KEY = 'budgeter.adbPath.v1';
+const DEFAULT_ADB_PATH =
+  '/mnt/c/Users/<username>/AppData/Local/Android/Sdk/platform-tools/adb.exe';
 
 const DEFAULT_POT_ALIASES: Record<string, string> = {
   pot_0000000000000000000001: 'Bills Pot (pre-Mar 2026)',
@@ -117,6 +131,39 @@ export function App() {
       // ignore storage quota errors
     }
   }, [potAliases]);
+
+  const [snoopSyncMeta, setSnoopSyncMeta] = useState<Record<string, SnoopJobMeta>>(() => {
+    try {
+      const saved = localStorage.getItem(SNOOP_SYNC_META_KEY);
+      return saved ? (JSON.parse(saved) as Record<string, SnoopJobMeta>) : {};
+    } catch {
+      return {};
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SNOOP_SYNC_META_KEY, JSON.stringify(snoopSyncMeta));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [snoopSyncMeta]);
+
+  const [adbPath, setAdbPath] = useState<string>(() => {
+    try {
+      return localStorage.getItem(ADB_PATH_STORAGE_KEY) || DEFAULT_ADB_PATH;
+    } catch {
+      return DEFAULT_ADB_PATH;
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(ADB_PATH_STORAGE_KEY, adbPath);
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [adbPath]);
 
   // View-specific local controls
   const [granularity, setGranularity] = useState<TimeGranularity>('auto');
@@ -252,6 +299,14 @@ export function App() {
     () => computeAccountBreakdown(filtered, accountGroupBy),
     [filtered, accountGroupBy],
   );
+  const snoopSyncQueue = useMemo(
+    () => buildSyncQueueFromOverrides(rawTransactions, categoryOverrides, snoopSyncMeta),
+    [rawTransactions, categoryOverrides, snoopSyncMeta],
+  );
+  const pendingSnoopSyncCount = useMemo(
+    () => snoopSyncQueue.filter((j) => j.status !== 'done' && j.status !== 'skipped').length,
+    [snoopSyncQueue],
+  );
 
   const jumpToTransactionsWithSearch = useCallback((query: string) => {
     setFilters((f) => ({ ...f, searchQuery: query }));
@@ -322,6 +377,17 @@ export function App() {
                 >
                   <Icon className="h-3.5 w-3.5" />
                   {tab.label}
+                  {tab.id === 'snoop-sync' && pendingSnoopSyncCount > 0 && (
+                    <span
+                      className={`rounded-full px-1.5 py-0.2 text-[10px] font-semibold tabular-nums ${
+                        active
+                          ? 'bg-emerald-500 text-white'
+                          : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                      }`}
+                    >
+                      {pendingSnoopSyncCount}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -809,7 +875,45 @@ export function App() {
                 onApplyBatchOverrides={(batch) =>
                   setCategoryOverrides((prev) => ({ ...prev, ...batch }))
                 }
-                onResetOverrides={() => setCategoryOverrides({})}
+                onResetOverrides={() => {
+                  setCategoryOverrides({});
+                  setSnoopSyncMeta({});
+                }}
+                onOpenSnoopSync={() => setActiveTab('snoop-sync')}
+                privacy={privacy}
+              />
+            )}
+
+            {activeTab === 'snoop-sync' && (
+              <SnoopSyncPanel
+                jobs={snoopSyncQueue}
+                adbPath={adbPath}
+                onChangeAdbPath={setAdbPath}
+                onUpdateJobMeta={(jobId, patch) =>
+                  setSnoopSyncMeta((prev) => ({
+                    ...prev,
+                    [jobId]: { ...prev[jobId], ...patch },
+                  }))
+                }
+                onBatchUpdateJobMeta={(patches) =>
+                  setSnoopSyncMeta((prev) => {
+                    const next = { ...prev };
+                    for (const [id, patch] of Object.entries(patches)) {
+                      next[id] = { ...next[id], ...patch };
+                    }
+                    return next;
+                  })
+                }
+                onChangeJobTargetCategory={(job, nextCategory) => {
+                  setCategoryOverrides((prev) => {
+                    const next = { ...prev };
+                    for (const txId of job.txIds) {
+                      next[txId] = nextCategory;
+                    }
+                    return next;
+                  });
+                }}
+                onOpenFixer={() => setActiveTab('fixer')}
                 privacy={privacy}
               />
             )}

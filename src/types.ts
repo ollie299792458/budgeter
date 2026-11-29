@@ -164,6 +164,7 @@ export type NavTab =
   | 'merchants'
   | 'accounts'
   | 'fixer'
+  | 'snoop-sync'
   | 'transactions';
 
 export type SuggestionSource = 'history' | 'gemini';
@@ -183,4 +184,52 @@ export interface CategorySuggestion {
   confidence: number; // 0-1
   source: SuggestionSource;
   reason: string;
+}
+
+export type SnoopSyncScope = 'merchant-all' | 'single-tx';
+export type SnoopSyncStatus =
+  | 'queued'
+  | 'running'
+  | 'awaiting-review'
+  | 'done'
+  | 'skipped'
+  | 'failed';
+export type SnoopExecutionMode = 'review' | 'guided' | 'auto';
+
+export interface SnoopSyncJob {
+  id: string;
+  txIds: string[];
+  merchant: string;
+  description: string;
+  sampleDate: string;
+  sampleAmount: number;
+  accountName: string;
+  fromCategory: string;
+  toCategory: string;
+  scope: SnoopSyncScope;
+  status: SnoopSyncStatus;
+  lastError?: string;
+}
+
+export interface SnoopJobMeta {
+  scope?: SnoopSyncScope;
+  status?: SnoopSyncStatus;
+  lastError?: string;
+}
+
+export interface UiBounds {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  cx: number;
+  cy: number;
+}
+
+export interface UiNode {
+  text: string;
+  contentDesc: string;
+  resourceId: string;
+  clickable: boolean;
+  bounds: UiBounds;
 }
