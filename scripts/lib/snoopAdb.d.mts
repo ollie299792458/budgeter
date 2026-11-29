@@ -24,18 +24,41 @@ export interface AdbUiNode {
   bounds: AdbUiBounds;
 }
 
+export function unescapeXml(str: string): string;
+export function parseUiNodes(xml: string): AdbUiNode[];
 export function resolveAdbBinary(customPath?: string): string;
 export function listDevices(adbPath: string): Promise<AdbDevice[]>;
 export function dumpUiXml(adbPath: string, serial: string): Promise<AdbUiNode[]>;
 export function captureScreenshotBase64(adbPath: string, serial: string): Promise<string | null>;
 export function extractVisibleLabels(nodes: AdbUiNode[], max?: number): string[];
 
+export function extractMonthPills(
+  nodes: AdbUiNode[],
+  screenMaxY?: number,
+): { node: AdbUiNode; monthIndex: number; yearHint: number | null; label: string }[];
+
+export function findActiveMonthPillIndex(
+  pills: { node: AdbUiNode; monthIndex: number; yearHint: number | null; label: string }[],
+  screenMaxX?: number,
+): number;
+
+export function findTransactionRowNode(
+  nodes: AdbUiNode[],
+  merchant: string,
+  sampleAmount: number,
+  accountName?: string,
+  minY?: number,
+  screenMaxY?: number,
+): AdbUiNode | null;
+
 export function prepareSnoopJob(
   adbPath: string,
   serial: string,
   job: {
     merchant: string;
+    sampleDate?: string;
     sampleAmount: number;
+    accountName?: string;
     fromCategory: string;
     toCategory: string;
     scope: string;

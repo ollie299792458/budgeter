@@ -143,17 +143,32 @@ export async function listDevices(adbPath) {
 }
 
 export async function dumpUiXml(adbPath, serial) {
-  await runAdb(
-    adbPath,
-    ['-s', serial, 'shell', 'uiautomator', 'dump', '/sdcard/budgeter_ui.xml'],
-    { timeoutMs: 12000 },
-  );
-  const { stdout } = await runAdb(
-    adbPath,
-    ['-s', serial, 'exec-out', 'cat', '/sdcard/budgeter_ui.xml'],
-    { timeoutMs: 12000 },
-  );
+  const cmd =
+    'uiautomator dump /sdcard/budgeter_ui.xml >/dev/null 2>&1 && cat /sdcard/budgeter_ui.xml';
+  let { stdout } = await runAdb(adbPath, ['-s', serial, 'exec-out', 'sh', '-c', cmd], {
+    timeoutMs: 12000,
+  });
+  if (!String(stdout).includes('<node')) {
+    await new Promise((r) => setTimeout(r, 250));
+    ({ stdout } = await runAdb(adbPath, ['-s', serial, 'exec-out', 'sh', '-c', cmd], {
+      timeoutMs: 12000,
+    }));
+  }
   return parseUiNodes(String(stdout));
+}
+
+export async function tapRepeat(adbPath, serial, x, y, count, delaySec = 0.42) {
+  if (count <= 0) return;
+  if (count === 1) {
+    await tap(adbPath, serial, x, y);
+    return;
+  }
+  const xi = Math.round(x);
+  const yi = Math.round(y);
+  const cmd = `i=0; while [ $i -lt ${count} ]; do input tap ${xi} ${yi}; i=$((i+1)); [ $i -lt ${count} ] && sleep ${delaySec}; done`;
+  await runAdb(adbPath, ['-s', serial, 'shell', 'sh', '-c', cmd], {
+    timeoutMs: Math.max(12000, count * 1500),
+  });
 }
 
 export async function captureScreenshotBase64(adbPath, serial) {
@@ -222,6 +237,24 @@ export function extractVisibleLabels(nodes, max = 32) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const MONTH_NAMES = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+];
+
+const MONTH_PILL_REGEX =
+  /^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)(?:\s*['’]?(\d{2,4}))?$/i;
+
 function getScreenExtent(nodes) {
   let maxX = 1080;
   let maxY = 2400;
@@ -233,73 +266,333 @@ function getScreenExtent(nodes) {
 }
 
 /**
- * Navigates Snoop to the target transaction & opens the category picker (or stops for review).
+ * Extracts horizontal month pills (e.g. "Sep", "Oct", "Nov", "Dec 25") from the upper carousel band.
  */
-export async function prepareSnoopJob(adbPath, serial, job, mode = 'review') {
-  let nodes = await dumpUiXml(adbPath, serial);
+export function extractMonthPills(nodes, screenMaxY) {
+  const maxY = screenMaxY ?? getScreenExtent(nodes).maxY;
+  const minY = maxY * 0.16;
+  const bandMaxY = maxY * 0.38;
 
-  // Step 1: Locate Search input / button (or switch to Transactions tab first)
-  let searchNode =
-    nodes.find(
-      (n) =>
-        n.className?.includes('EditText') ||
-        /search/i.test(n.resourceId) ||
-        /search/i.test(n.text) ||
-        /search/i.test(n.contentDesc),
-    ) ?? null;
+  const pills = [];
+  for (const node of nodes) {
+    if (node.bounds.cy < minY || node.bounds.cy > bandMaxY) continue;
+    const raw = (node.text || node.contentDesc).trim();
+    if (!raw) continue;
+    const m = MONTH_PILL_REGEX.exec(raw);
+    if (!m) continue;
 
-  if (!searchNode) {
-    const txTab = findAnyMatchingNode(nodes, ['Transactions', 'Activity', 'Spending']);
-    if (txTab) {
-      await tap(adbPath, serial, txTab.bounds.cx, txTab.bounds.cy);
-      await sleep(900);
-      nodes = await dumpUiXml(adbPath, serial);
-      searchNode =
-        nodes.find(
-          (n) =>
-            n.className?.includes('EditText') ||
-            /search/i.test(n.resourceId) ||
-            /search/i.test(n.text) ||
-            /search/i.test(n.contentDesc),
-        ) ?? null;
+    const monthIndex =
+      MONTH_NAMES.findIndex((name) => name.toLowerCase() === m[1].toLowerCase()) + 1;
+    if (monthIndex <= 0) continue;
+
+    let yearHint = null;
+    if (m[2]) {
+      const yNum = Number(m[2]);
+      yearHint = m[2].length === 2 ? 2000 + yNum : yNum;
+    }
+
+    pills.push({
+      node,
+      monthIndex,
+      yearHint,
+      label: raw,
+    });
+  }
+
+  return pills.sort((a, b) => a.node.bounds.cx - b.node.bounds.cx);
+}
+
+function normalizeMoney(str) {
+  return String(str ?? '')
+    .replace(/[£$€,\s]/g, '')
+    .replace(/^[+-]/, '');
+}
+
+/**
+ * Finds the best transaction row node in the scrollable list by pairing merchant text
+ * with the formatted GBP amount on the same horizontal band.
+ */
+export function findTransactionRowNode(
+  nodes,
+  merchant,
+  sampleAmount,
+  accountName = '',
+  minY,
+  screenMaxY,
+) {
+  const maxY = screenMaxY ?? getScreenExtent(nodes).maxY;
+  const listMinY = minY ?? maxY * 0.30;
+  const listMaxY = maxY * 0.90;
+
+  const listNodes = nodes.filter(
+    (n) => n.bounds.cy >= listMinY && n.bounds.cy <= listMaxY,
+  );
+
+  const merchantNeedle = String(merchant ?? '').trim().toLowerCase();
+  const absAmt = Math.abs(Number(sampleAmount) || 0).toFixed(2);
+  const accountNeedle = String(accountName ?? '').trim().toLowerCase();
+
+  const merchantNodes = merchantNeedle
+    ? listNodes.filter((n) => {
+        const t = n.text.trim().toLowerCase();
+        const d = n.contentDesc.trim().toLowerCase();
+        return t.includes(merchantNeedle) || d.includes(merchantNeedle);
+      })
+    : [];
+
+  const amountNodes = listNodes.filter((n) => {
+    const t = normalizeMoney(n.text);
+    const d = normalizeMoney(n.contentDesc);
+    return t === absAmt || d === absAmt || t.endsWith(absAmt) || d.endsWith(absAmt);
+  });
+
+  // Best match: merchant node paired horizontally with matching amount node
+  let bestPairNode = null;
+  let bestPairScore = -1;
+
+  for (const mNode of merchantNodes) {
+    for (const aNode of amountNodes) {
+      const dy = Math.abs(mNode.bounds.cy - aNode.bounds.cy);
+      if (dy > 130) continue;
+
+      let score = 200 - dy;
+      const mExact =
+        mNode.text.trim().toLowerCase() === merchantNeedle ||
+        mNode.contentDesc.trim().toLowerCase() === merchantNeedle;
+      if (mExact) score += 30;
+
+      if (accountNeedle) {
+        const hasAccountMatch = listNodes.some((n) => {
+          const nDy = Math.abs(n.bounds.cy - mNode.bounds.cy);
+          if (nDy > 140) return false;
+          const t = (n.text || n.contentDesc).trim().toLowerCase();
+          return Boolean(t) && (t.includes(accountNeedle) || accountNeedle.includes(t));
+        });
+        if (hasAccountMatch) score += 40;
+      }
+
+      if (score > bestPairScore) {
+        bestPairScore = score;
+        bestPairNode = mNode;
+      }
     }
   }
 
-  if (searchNode) {
-    await tap(adbPath, serial, searchNode.bounds.cx, searchNode.bounds.cy);
-    await sleep(500);
-    // Clear existing search text if a clear button exists, or select-all + delete
-    const nodesAfterFocus = await dumpUiXml(adbPath, serial);
-    const clearBtn = findAnyMatchingNode(nodesAfterFocus, ['Clear', 'clear_button', 'close']);
-    if (clearBtn) {
-      await tap(adbPath, serial, clearBtn.bounds.cx, clearBtn.bounds.cy);
-      await sleep(250);
-    } else {
-      await keyEvent(adbPath, serial, 'KEYCODE_MOVE_END');
-      for (let i = 0; i < 6; i++) {
-        await keyEvent(adbPath, serial, 'KEYCODE_DEL');
+  if (bestPairNode) return bestPairNode;
+
+  // Fallback: if only one matching merchant node is visible on screen
+  if (merchantNodes.length === 1 && (!sampleAmount || amountNodes.length === 0)) {
+    return merchantNodes[0];
+  }
+
+  // Fallback: if amount is unique on screen (e.g. Snoop shortened the merchant name)
+  if (amountNodes.length === 1 && merchantNodes.length === 0) {
+    return amountNodes[0];
+  }
+
+  return null;
+}
+
+/**
+ * Finds the centered active month pill index (closest to screen horizontal center).
+ */
+export function findActiveMonthPillIndex(pills, screenMaxX = 1080) {
+  if (!Array.isArray(pills) || pills.length === 0) return -1;
+  const centerX = screenMaxX * 0.5;
+  let bestIdx = 0;
+  let bestDist = Infinity;
+  for (let i = 0; i < pills.length; i++) {
+    const dist = Math.abs(pills[i].node.bounds.cx - centerX);
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
+/**
+ * Steps Snoop's horizontal month carousel by tapping the adjacent left/right month pill
+ * (batched in a single ADB call, then verified with a UI dump).
+ */
+async function selectMonthInSnoop(adbPath, serial, sampleDate) {
+  const targetYear = Number(sampleDate.slice(0, 4));
+  const targetMonth = Number(sampleDate.slice(5, 7));
+  const targetYM = targetYear * 12 + targetMonth;
+
+  let nodes = await dumpUiXml(adbPath, serial);
+  let { maxX, maxY } = getScreenExtent(nodes);
+  let pills = extractMonthPills(nodes, maxY);
+
+  if (pills.length === 0) {
+    const navTarget = findAnyMatchingNode(nodes, [
+      'All Transactions',
+      'Transactions',
+      'Activity',
+      'Spending',
+    ]);
+    if (navTarget) {
+      await tap(adbPath, serial, navTarget.bounds.cx, navTarget.bounds.cy);
+      await sleep(750);
+      nodes = await dumpUiXml(adbPath, serial);
+      ({ maxX, maxY } = getScreenExtent(nodes));
+      pills = extractMonthPills(nodes, maxY);
+    }
+  }
+
+  if (pills.length === 0) {
+    return {
+      ok: false,
+      stage: 'month',
+      message: `Could not locate Snoop's month selector bar on screen for ${sampleDate.slice(0, 7)}. Open All Transactions in Snoop and retry.`,
+      nodes,
+    };
+  }
+
+  // Track inferred year across unlabeled month pills when stepping past Jan <-> Dec
+  const initialActiveIdx = findActiveMonthPillIndex(pills, maxX);
+  let inferredActiveYear =
+    pills[initialActiveIdx]?.yearHint ?? new Date().getFullYear();
+  let prevActiveMonth = pills[initialActiveIdx]?.monthIndex ?? targetMonth;
+
+  for (let round = 0; round < 4; round++) {
+    const activeIdx = findActiveMonthPillIndex(pills, maxX);
+    const activePill = pills[activeIdx];
+    if (!activePill) break;
+
+    if (activePill.yearHint !== null) {
+      inferredActiveYear = activePill.yearHint;
+    } else if (round > 0) {
+      // Detect Jan <-> Dec year wrap across rounds
+      if (activePill.monthIndex > prevActiveMonth + 6) {
+        inferredActiveYear -= 1;
+      } else if (prevActiveMonth > activePill.monthIndex + 6) {
+        inferredActiveYear += 1;
       }
     }
+    prevActiveMonth = activePill.monthIndex;
 
-    const queryText = job.merchant.slice(0, 24);
-    await inputText(adbPath, serial, queryText);
-    await keyEvent(adbPath, serial, 'KEYCODE_ENTER');
-    await sleep(1200);
+    const currentActiveYM = inferredActiveYear * 12 + activePill.monthIndex;
+    const deltaMonths = targetYM - currentActiveYM;
+
+    if (deltaMonths === 0) {
+      return { ok: true, nodes, monthLabel: activePill.label };
+    }
+
+    const barY = activePill.node.bounds.cy;
+    const steps = Math.min(Math.abs(deltaMonths), 12);
+
+    if (deltaMonths < 0) {
+      // Older month: tap the pill 1 over to the left repeatedly
+      const leftStepX =
+        activeIdx > 0
+          ? pills[activeIdx - 1].node.bounds.cx
+          : Math.round(activePill.node.bounds.cx - maxX * 0.21);
+      await tapRepeat(adbPath, serial, leftStepX, barY, steps, 0.42);
+    } else {
+      // Newer month: tap the pill 1 over to the right repeatedly
+      const rightStepX =
+        activeIdx < pills.length - 1
+          ? pills[activeIdx + 1].node.bounds.cx
+          : Math.round(activePill.node.bounds.cx + maxX * 0.21);
+      await tapRepeat(adbPath, serial, rightStepX, barY, steps, 0.42);
+    }
+
+    await sleep(550);
+    nodes = await dumpUiXml(adbPath, serial);
+    ({ maxX, maxY } = getScreenExtent(nodes));
+    pills = extractMonthPills(nodes, maxY);
+    if (pills.length === 0) break;
+  }
+
+  return {
+    ok: false,
+    stage: 'month',
+    message: `Could not reach month ${sampleDate.slice(0, 7)} in Snoop's month bar. Select it manually in the emulator and retry.`,
+    nodes,
+  };
+}
+
+/**
+ * Navigates Snoop by selecting the target month and scrolling the transaction list,
+ * then opens the matching row and category picker (or pauses for review).
+ */
+export async function prepareSnoopJob(adbPath, serial, job, mode = 'review') {
+  let nodes;
+  let monthLabel = job.sampleDate ? job.sampleDate.slice(0, 7) : '';
+
+  // Step 1: Select the transaction's month pill
+  if (job.sampleDate && /^\d{4}-\d{2}-\d{2}$/.test(job.sampleDate)) {
+    const monthRes = await selectMonthInSnoop(adbPath, serial, job.sampleDate);
+    nodes = monthRes.nodes;
+    if (!monthRes.ok) {
+      const screenshotBase64 = await captureScreenshotBase64(adbPath, serial);
+      return {
+        ok: false,
+        stage: monthRes.stage,
+        message: monthRes.message,
+        targetNode: null,
+        screenshotBase64,
+        visibleLabels: extractVisibleLabels(nodes),
+      };
+    }
+    monthLabel = monthRes.monthLabel || monthLabel;
+  } else {
     nodes = await dumpUiXml(adbPath, serial);
   }
 
-  // Step 2: Find matching transaction row by merchant or formatted GBP amount
-  const absAmt = Math.abs(Number(job.sampleAmount) || 0).toFixed(2);
-  let rowNode =
-    findMatchingNode(nodes, job.merchant, { clickableOnly: false }) ??
-    findMatchingNode(nodes, absAmt, { clickableOnly: false });
+  // Step 2: Scroll vertically through the month's transaction list to find merchant + amount
+  const { maxX, maxY } = getScreenExtent(nodes);
+  const pills = extractMonthPills(nodes, maxY);
+  const listMinY =
+    pills.length > 0
+      ? Math.max(...pills.map((p) => p.node.bounds.y2)) + 10
+      : Math.round(maxY * 0.30);
+
+  let rowNode = null;
+  let prevLabelsSig = '';
+  let sameScreenCount = 0;
+
+  for (let scrollAttempt = 0; scrollAttempt < 18; scrollAttempt++) {
+    rowNode = findTransactionRowNode(
+      nodes,
+      job.merchant,
+      job.sampleAmount,
+      job.accountName,
+      listMinY,
+      maxY,
+    );
+    if (rowNode) break;
+
+    const sig = extractVisibleLabels(nodes, 20).join('|');
+    if (sig === prevLabelsSig) {
+      sameScreenCount += 1;
+      if (sameScreenCount >= 2) break; // Reached bottom of list
+    } else {
+      sameScreenCount = 0;
+    }
+    prevLabelsSig = sig;
+
+    await swipe(
+      adbPath,
+      serial,
+      Math.round(maxX * 0.5),
+      Math.round(maxY * 0.78),
+      Math.round(maxX * 0.5),
+      Math.round(maxY * 0.34),
+      260,
+    );
+    await sleep(400);
+    nodes = await dumpUiXml(adbPath, serial);
+  }
 
   if (!rowNode) {
+    const absAmt = Math.abs(Number(job.sampleAmount) || 0).toFixed(2);
     const screenshotBase64 = await captureScreenshotBase64(adbPath, serial);
     return {
       ok: false,
-      stage: 'search',
-      message: `Searched "${job.merchant}", but couldn't match a transaction row automatically. You can tap the row in the emulator and press "Mark Done Manually".`,
+      stage: 'scroll',
+      message: `Selected ${monthLabel || 'month'} and scrolled the list, but couldn't match "${job.merchant}" (£${absAmt}). Tap it in the emulator and press "Mark Done Manually".`,
       targetNode: null,
       screenshotBase64,
       visibleLabels: extractVisibleLabels(nodes),
@@ -308,7 +601,7 @@ export async function prepareSnoopJob(adbPath, serial, job, mode = 'review') {
 
   // Tap transaction row to open detail screen
   await tap(adbPath, serial, rowNode.bounds.cx, rowNode.bounds.cy);
-  await sleep(950);
+  await sleep(700);
   nodes = await dumpUiXml(adbPath, serial);
 
   // In Guided mode, stop right on the transaction detail screen for the user
@@ -347,7 +640,7 @@ export async function prepareSnoopJob(adbPath, serial, job, mode = 'review') {
   }
 
   await tap(adbPath, serial, catButton.bounds.cx, catButton.bounds.cy);
-  await sleep(850);
+  await sleep(600);
   nodes = await dumpUiXml(adbPath, serial);
 
   // Step 4: Locate target Snoop category (scroll down once if not immediately visible)

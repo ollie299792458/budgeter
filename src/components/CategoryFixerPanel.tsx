@@ -1,5 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   Check,
   CheckCheck,
   Download,
@@ -32,6 +35,8 @@ interface CategoryFixerPanelProps {
 }
 
 type QueueFilter = 'all-issues' | 'general-only' | 'history-matches' | 'needs-ai';
+type ConfidenceFilter = 'all' | '100' | 'high' | 'low' | 'none';
+type SortKey = 'confidence' | 'date' | 'merchant' | 'amount' | 'current';
 type GeminiModel = 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite';
 
 const BATCH_SIZE = 35;
@@ -47,6 +52,9 @@ export function CategoryFixerPanel({
 }: CategoryFixerPanelProps) {
   const [selectedMonth, setSelectedMonth] = useState<string>('ALL');
   const [queueFilter, setQueueFilter] = useState<QueueFilter>('all-issues');
+  const [confidenceFilter, setConfidenceFilter] = useState<ConfidenceFilter>('all');
+  const [sortKey, setSortKey] = useState<SortKey>('confidence');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
   const [visibleLimit, setVisibleLimit] = useState<number>(50);
   const [dismissedIds, setDismissedIds] = useState<Set<string>>(() => new Set());
   const [aiSuggestions, setAiSuggestions] = useState<Map<string, CategorySuggestion>>(
@@ -101,8 +109,17 @@ export function CategoryFixerPanel({
     return map;
   }, [historicalSuggestions, aiSuggestions]);
 
-  // Build candidate rows for the active month & filter
-  const queueRows = useMemo(() => {
+  const toggleSort = (key: SortKey) => {
+    if (sortKey === key) {
+      setSortDir((d) => (d === 'desc' ? 'asc' : 'desc'));
+    } else {
+      setSortKey(key);
+      setSortDir(key === 'merchant' || key === 'current' ? 'asc' : 'desc');
+    }
+  };
+
+  // Build candidate rows for the active month & queue filter
+  const baseQueueRows = useMemo(() => {
     const list: { tx: Transaction; suggestion?: CategorySuggestion }[] = [];
 
     for (const tx of transactions) {
@@ -132,17 +149,44 @@ export function CategoryFixerPanel({
       }
     }
 
-    // Put items with suggestions first, sorted by confidence desc, then date desc
-    return list.sort((a, b) => {
-      const aHas = a.suggestion ? 1 : 0;
-      const bHas = b.suggestion ? 1 : 0;
-      if (aHas !== bHas) return bHas - aHas;
-      if (a.suggestion && b.suggestion && a.suggestion.confidence !== b.suggestion.confidence) {
-        return b.suggestion.confidence - a.suggestion.confidence;
-      }
-      return a.tx.date < b.tx.date ? 1 : -1;
-    });
+    return list;
   }, [transactions, dismissedIds, selectedMonth, queueFilter, mergedSuggestions]);
+
+  // Apply fidelity filter and user-selected sort
+  const queueRows = useMemo(() => {
+    const filtered = baseQueueRows.filter(({ suggestion }) => {
+      if (confidenceFilter === 'all') return true;
+      if (confidenceFilter === '100') return Boolean(suggestion && suggestion.confidence >= 0.999);
+      if (confidenceFilter === 'high') {
+        return Boolean(
+          suggestion && suggestion.confidence >= 0.85 && suggestion.confidence < 0.999,
+        );
+      }
+      if (confidenceFilter === 'low') return Boolean(suggestion && suggestion.confidence < 0.85);
+      return !suggestion;
+    });
+
+    const dir = sortDir === 'asc' ? 1 : -1;
+    return [...filtered].sort((a, b) => {
+      let cmp = 0;
+      if (sortKey === 'date') {
+        cmp = a.tx.date.localeCompare(b.tx.date);
+      } else if (sortKey === 'merchant') {
+        cmp = a.tx.merchant.localeCompare(b.tx.merchant, undefined, { sensitivity: 'base' });
+      } else if (sortKey === 'amount') {
+        cmp = Math.abs(a.tx.amount) - Math.abs(b.tx.amount);
+      } else if (sortKey === 'current') {
+        cmp = a.tx.category.localeCompare(b.tx.category, undefined, { sensitivity: 'base' });
+      } else {
+        const aConf = a.suggestion ? a.suggestion.confidence : -1;
+        const bConf = b.suggestion ? b.suggestion.confidence : -1;
+        cmp = aConf - bConf;
+      }
+      if (cmp !== 0) return cmp * dir;
+      // Tie-breaker: newest date first
+      return a.tx.date < b.tx.date ? 1 : a.tx.date > b.tx.date ? -1 : 0;
+    });
+  }, [baseQueueRows, confidenceFilter, sortKey, sortDir]);
 
   const uncleanedMonthsCount = useMemo(
     () => monthHygiene.filter((m) => m.status === 'uncleaned').length,
@@ -162,12 +206,12 @@ export function CategoryFixerPanel({
 
   const unresolvedGeneralRows = useMemo(
     () =>
-      queueRows.filter(
+      baseQueueRows.filter(
         (r) =>
           (r.tx.category === 'General' || r.tx.category === 'Uncategorised') &&
           !r.suggestion,
       ),
-    [queueRows],
+    [baseQueueRows],
   );
 
   const handleSaveSessionKey = (val: string) => {
@@ -403,6 +447,19 @@ export function CategoryFixerPanel({
                 {label}
               </button>
             ))}
+
+            <select
+              aria-label="Filter by suggestion fidelity"
+              value={confidenceFilter}
+              onChange={(e) => setConfidenceFilter(e.target.value as ConfidenceFilter)}
+              className="rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 focus:border-emerald-500 focus:outline-none dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200"
+            >
+              <option value="all">All Fidelity</option>
+              <option value="100">100% Only</option>
+              <option value="high">High (85–99%)</option>
+              <option value="low">Low (&lt;85%)</option>
+              <option value="none">Unscored</option>
+            </select>
           </div>
 
           {/* Right Controls: Gemini + Bulk Accept + Export */}
@@ -524,12 +581,54 @@ export function CategoryFixerPanel({
           <table className="w-full table-auto text-left text-xs">
             <thead>
               <tr className="border-b border-slate-200 text-slate-500 dark:border-slate-800 dark:text-slate-400">
-                <th className="pb-2.5 pr-2 font-medium">Date</th>
-                <th className="pb-2.5 pr-2 font-medium">Merchant</th>
-                <th className="pb-2.5 pr-2 text-right font-medium">Amount</th>
-                <th className="pb-2.5 pr-2 font-medium">Current</th>
+                {(
+                  [
+                    ['date', 'Date', ''],
+                    ['merchant', 'Merchant', ''],
+                    ['amount', 'Amount', 'justify-end'],
+                    ['current', 'Current', ''],
+                  ] as [SortKey, string, string][]
+                ).map(([key, label, alignClass]) => {
+                  const active = sortKey === key;
+                  const SortIcon = !active
+                    ? ArrowUpDown
+                    : sortDir === 'asc'
+                      ? ArrowUp
+                      : ArrowDown;
+                  return (
+                    <th key={key} className="pb-2.5 pr-2 font-medium">
+                      <button
+                        type="button"
+                        onClick={() => toggleSort(key)}
+                        className={`inline-flex w-full items-center gap-1 transition-colors hover:text-slate-900 dark:hover:text-white ${alignClass} ${
+                          active ? 'text-emerald-600 dark:text-emerald-400' : ''
+                        }`}
+                      >
+                        <span>{label}</span>
+                        <SortIcon className="h-3 w-3 shrink-0 opacity-75" />
+                      </button>
+                    </th>
+                  );
+                })}
                 <th className="pb-2.5 pr-2 font-medium">Suggested</th>
-                <th className="pb-2.5 pr-2 font-medium">Source & Reason</th>
+                <th className="pb-2.5 pr-2 font-medium">
+                  <button
+                    type="button"
+                    onClick={() => toggleSort('confidence')}
+                    className={`inline-flex items-center gap-1 transition-colors hover:text-slate-900 dark:hover:text-white ${
+                      sortKey === 'confidence' ? 'text-emerald-600 dark:text-emerald-400' : ''
+                    }`}
+                  >
+                    <span>Source &amp; Reason</span>
+                    {sortKey !== 'confidence' ? (
+                      <ArrowUpDown className="h-3 w-3 shrink-0 opacity-75" />
+                    ) : sortDir === 'asc' ? (
+                      <ArrowUp className="h-3 w-3 shrink-0 opacity-75" />
+                    ) : (
+                      <ArrowDown className="h-3 w-3 shrink-0 opacity-75" />
+                    )}
+                  </button>
+                </th>
                 <th className="pb-2.5 text-right font-medium">Action</th>
               </tr>
             </thead>

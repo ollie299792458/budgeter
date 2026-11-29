@@ -7,6 +7,12 @@ import {
   serializeSyncQueueJson,
   unescapeXml,
 } from './snoopSync';
+import {
+  extractMonthPills,
+  findActiveMonthPillIndex,
+  findTransactionRowNode,
+  parseUiNodes as parseAdbUiNodes,
+} from '../../scripts/lib/snoopAdb.mjs';
 
 const SYNC_CSV = `Date,Merchant Name,Description,Amount,Category,Notes,Account Provider,Account Name,Status,Sub Type
 2026-01-10,Taobao.Com,TAOBAO,-22.00,General,,American Express,BA Amex,,
@@ -94,5 +100,37 @@ describe('Snoop sync queue & UIAutomator utilities', () => {
     expect(parsed.totalJobs).toBe(2);
     expect(parsed.totalTransactionsCovered).toBe(3);
     expect(parsed.jobs).toHaveLength(2);
+  });
+
+  it('extracts Snoop month pills and disambiguates duplicate merchant rows by £ amount', () => {
+    const screenXml = `
+      <hierarchy rotation="0">
+        <node text="All Transactions" content-desc="" resource-id="" clickable="false" bounds="[40,180][500,240]" />
+        <node text="Sep" content-desc="" resource-id="" clickable="true" bounds="[20,620][140,680]" />
+        <node text="Oct" content-desc="" resource-id="" clickable="true" bounds="[240,620][360,680]" />
+        <node text="Nov" content-desc="" resource-id="" clickable="true" bounds="[460,620][620,680]" />
+        <node text="ASDA" content-desc="" resource-id="" clickable="false" bounds="[200,1040][400,1100]" />
+        <node text="£26.04" content-desc="" resource-id="" clickable="false" bounds="[860,1020][1020,1080]" />
+        <node text="BA Amex" content-desc="" resource-id="" clickable="false" bounds="[820,1090][980,1130]" />
+        <node text="ASDA" content-desc="" resource-id="" clickable="false" bounds="[200,1920][400,1980]" />
+        <node text="£2.20" content-desc="" resource-id="" clickable="false" bounds="[880,1900][1020,1960]" />
+        <node text="BA Amex" content-desc="" resource-id="" clickable="false" bounds="[820,1970][980,2010]" />
+        <node text="Home" content-desc="" resource-id="" clickable="true" bounds="[40,2240][180,2360]" />
+      </hierarchy>
+    `;
+
+    const nodes = parseAdbUiNodes(screenXml);
+    const pills = extractMonthPills(nodes, 2400);
+    expect(pills.map((p) => p.label)).toEqual(['Sep', 'Oct', 'Nov']);
+    expect(pills.map((p) => p.monthIndex)).toEqual([9, 10, 11]);
+    const activeIdx = findActiveMonthPillIndex(pills, 1080);
+    expect(activeIdx).toBe(2); // Nov centered near 540
+    expect(pills[activeIdx - 1].label).toBe('Oct'); // 1 over to the left
+
+    const firstAsda = findTransactionRowNode(nodes, 'ASDA', -26.04, 'BA Amex', 700, 2400);
+    expect(firstAsda?.bounds.cy).toBe(1070);
+
+    const secondAsda = findTransactionRowNode(nodes, 'ASDA', -2.20, 'BA Amex', 700, 2400);
+    expect(secondAsda?.bounds.cy).toBe(1950);
   });
 });

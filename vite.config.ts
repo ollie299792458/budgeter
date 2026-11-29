@@ -291,7 +291,9 @@ Rules:
             mode?: string;
             job: {
               merchant: string;
+              sampleDate?: string;
               sampleAmount: number;
+              accountName?: string;
               fromCategory: string;
               toCategory: string;
               scope: string;
