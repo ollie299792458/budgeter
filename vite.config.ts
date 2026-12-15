@@ -8,11 +8,16 @@ import {
   captureScreenshotBase64,
   confirmSnoopJob,
   dumpUiXml,
+  ensureEmulatorRunning,
   extractVisibleLabels,
+  isEmulatorBooting,
+  launchSnoop,
+  listAvds,
   listDevices,
   prepareSnoopJob,
   resolveAdbBinary,
 } from './scripts/lib/snoopAdb.mjs';
+import { createSnoopBatchRunner, type SnoopBatchJobInput } from './scripts/lib/snoopBatchRunner.mjs';
 
 function readJsonBody<T>(req: IncomingMessage): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -50,7 +55,8 @@ interface SuggestRequestBody {
  * 1. Serving local data/transactions.csv (never bundled into dist/)
  * 2. Calling the Gemini Interactions API for Snoop category inference (store: false)
  */
-function budgeterLocalPlugin(envApiKey: string): Plugin {
+function budgeterLocalPlugin(envApiKey: string, envSnoopPin = ''): Plugin {
+  const batchRunner = createSnoopBatchRunner();
   return {
     name: 'budgeter-local-dev-api',
     configureServer(server) {
@@ -229,17 +235,62 @@ Rules:
           const url = new URL(req.url ?? '/', 'http://127.0.0.1');
           const customAdb = url.searchParams.get('adbPath') ?? undefined;
           const adbPath = resolveAdbBinary(customAdb);
-          const devices = await listDevices(adbPath);
+          const [devices, avds] = await Promise.all([listDevices(adbPath), listAvds(adbPath)]);
           const emulatorOnline = devices.some((d) => d.state === 'device');
-          res.end(JSON.stringify({ adbPath, devices, emulatorOnline }));
+          res.end(
+            JSON.stringify({
+              adbPath,
+              devices,
+              avds,
+              emulatorOnline,
+              emulatorBooting: isEmulatorBooting(),
+              hasEnvPin: Boolean(envSnoopPin),
+            }),
+          );
         } catch (err) {
           res.statusCode = 200;
           res.end(
             JSON.stringify({
               adbPath: resolveAdbBinary(),
               devices: [],
+              avds: [],
               emulatorOnline: false,
+              emulatorBooting: isEmulatorBooting(),
+              hasEnvPin: Boolean(envSnoopPin),
               error: err instanceof Error ? err.message : 'Could not run adb',
+            }),
+          );
+        }
+      });
+
+      server.middlewares.use('/api/adb/start-emulator', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        if (req.method !== 'POST') {
+          res.statusCode = 405;
+          res.end(JSON.stringify({ error: 'Method not allowed' }));
+          return;
+        }
+        try {
+          const body = await readJsonBody<{
+            adbPath?: string;
+            serial?: string;
+            avdName?: string;
+          }>(req);
+          const adbPath = resolveAdbBinary(body.adbPath);
+          const result = await ensureEmulatorRunning(adbPath, {
+            serial: body.serial?.trim() || 'emulator-5554',
+            avdName: body.avdName?.trim(),
+          });
+          res.end(JSON.stringify(result));
+        } catch (err) {
+          res.statusCode = 500;
+          res.end(
+            JSON.stringify({
+              ok: false,
+              serial: 'emulator-5554',
+              started: false,
+              avdName: '',
+              error: err instanceof Error ? err.message : 'Failed to start emulator',
             }),
           );
         }
@@ -277,6 +328,54 @@ Rules:
         }
       });
 
+      server.middlewares.use('/api/adb/launch-snoop', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        if (req.method !== 'POST') {
+          res.statusCode = 405;
+          res.end(JSON.stringify({ error: 'Method not allowed' }));
+          return;
+        }
+        try {
+          const body = await readJsonBody<{
+            adbPath?: string;
+            serial?: string;
+            pin?: string;
+            avdName?: string;
+            autoStartEmulator?: boolean;
+          }>(req);
+          const adbPath = resolveAdbBinary(body.adbPath);
+          const serial = body.serial?.trim() || 'emulator-5554';
+          const effectivePin = (body.pin ?? '').trim() || envSnoopPin;
+          const result = await launchSnoop(adbPath, serial, effectivePin, {
+            avdName: body.avdName?.trim(),
+            autoStartEmulator: body.autoStartEmulator,
+          });
+          res.end(
+            JSON.stringify({
+              ok: result.ok,
+              stage: result.stage,
+              message: result.message,
+              serial: result.serial,
+              emulatorStarted: result.emulatorStarted,
+              nodeCount: result.nodes.length,
+              visibleLabels: extractVisibleLabels(result.nodes, 40),
+              screenshotBase64: result.screenshotBase64,
+            }),
+          );
+        } catch (err) {
+          res.statusCode = 500;
+          res.end(
+            JSON.stringify({
+              ok: false,
+              stage: 'error',
+              message: err instanceof Error ? err.message : 'Failed to launch Snoop',
+              visibleLabels: [],
+              screenshotBase64: null,
+            }),
+          );
+        }
+      });
+
       server.middlewares.use('/api/adb/prepare-job', async (req, res) => {
         res.setHeader('Content-Type', 'application/json');
         if (req.method !== 'POST') {
@@ -289,6 +388,9 @@ Rules:
             adbPath?: string;
             serial?: string;
             mode?: string;
+            pin?: string;
+            avdName?: string;
+            autoStartEmulator?: boolean;
             job: {
               merchant: string;
               sampleDate?: string;
@@ -302,7 +404,18 @@ Rules:
           }>(req);
           const adbPath = resolveAdbBinary(body.adbPath);
           const serial = body.serial?.trim() || 'emulator-5554';
-          const result = await prepareSnoopJob(adbPath, serial, body.job, body.mode ?? 'review');
+          const effectivePin = (body.pin ?? '').trim() || envSnoopPin;
+          const result = await prepareSnoopJob(
+            adbPath,
+            serial,
+            body.job,
+            body.mode ?? 'review',
+            effectivePin,
+            {
+              avdName: body.avdName?.trim(),
+              autoStartEmulator: body.autoStartEmulator,
+            },
+          );
           res.end(JSON.stringify(result));
         } catch (err) {
           res.statusCode = 500;
@@ -348,6 +461,85 @@ Rules:
           );
         }
       });
+
+      // Server-side background batch queue endpoints (survive tab switches / browser reloads)
+      server.middlewares.use('/api/adb/batch/status', (_req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify(batchRunner.getStatus()));
+      });
+
+      server.middlewares.use('/api/adb/batch/start', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        if (req.method !== 'POST') {
+          res.statusCode = 405;
+          res.end(JSON.stringify({ error: 'Method not allowed' }));
+          return;
+        }
+        try {
+          const body = await readJsonBody<{
+            jobs: SnoopBatchJobInput[];
+            mode?: string;
+            adbPath?: string;
+            serial?: string;
+            avdName?: string;
+            pin?: string;
+          }>(req);
+          const effectivePin = (body.pin ?? '').trim() || envSnoopPin;
+          const result = batchRunner.start({
+            jobs: body.jobs,
+            mode: body.mode ?? 'review',
+            adbPath: body.adbPath ?? '',
+            serial: body.serial?.trim() || 'emulator-5554',
+            avdName: body.avdName?.trim() || '',
+            pin: effectivePin,
+          });
+          if (!result.ok) res.statusCode = 409;
+          res.end(JSON.stringify(result));
+        } catch (err) {
+          res.statusCode = 500;
+          res.end(
+            JSON.stringify({
+              ok: false,
+              error: err instanceof Error ? err.message : 'Failed to start batch',
+            }),
+          );
+        }
+      });
+
+      server.middlewares.use('/api/adb/batch/action', async (req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        if (req.method !== 'POST') {
+          res.statusCode = 405;
+          res.end(JSON.stringify({ error: 'Method not allowed' }));
+          return;
+        }
+        try {
+          const body = await readJsonBody<{
+            type: 'confirm' | 'mark-done' | 'skip' | 'retry';
+            pin?: string;
+          }>(req);
+          const effectivePin = (body.pin ?? '').trim() || envSnoopPin;
+          const result = batchRunner.action({
+            type: body.type,
+            pin: body.type === 'retry' ? effectivePin : undefined,
+          });
+          if (!result.ok) res.statusCode = 409;
+          res.end(JSON.stringify(result));
+        } catch (err) {
+          res.statusCode = 500;
+          res.end(
+            JSON.stringify({
+              ok: false,
+              error: err instanceof Error ? err.message : 'Failed to apply batch action',
+            }),
+          );
+        }
+      });
+
+      server.middlewares.use('/api/adb/batch/stop', (_req, res) => {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify(batchRunner.stop()));
+      });
     },
   };
 }
@@ -355,9 +547,10 @@ Rules:
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '');
   const envApiKey = env.GEMINI_API_KEY || process.env.GEMINI_API_KEY || '';
+  const envSnoopPin = (env.SNOOP_PIN || process.env.SNOOP_PIN || '').trim();
 
   return {
-    plugins: [react(), budgeterLocalPlugin(envApiKey)],
+    plugins: [react(), budgeterLocalPlugin(envApiKey, envSnoopPin)],
     server: {
       port: 5173,
       host: '127.0.0.1',

@@ -35,14 +35,41 @@ interface AdbDeviceInfo {
   model?: string;
 }
 
-interface ReviewState {
+interface ServerBatchResult {
+  jobId: string;
+  status: SnoopSyncStatus;
+  durationMs: number | null;
+  message: string;
+  error?: string;
+}
+
+interface ServerBatchReview {
   jobId: string;
   stage: string;
   message: string;
-  targetBounds?: UiBounds;
+  targetBounds?: UiBounds | null;
   screenshotBase64?: string | null;
   visibleLabels: string[];
   ok: boolean;
+}
+
+interface ServerBatchStatus {
+  runId: string | null;
+  status: 'idle' | 'running' | 'awaiting-review' | 'completed' | 'stopped' | 'error';
+  mode: SnoopExecutionMode;
+  serial: string;
+  totalJobs: number;
+  completedCount: number;
+  failedCount: number;
+  skippedCount: number;
+  remainingCount: number;
+  avgJobMs: number | null;
+  currentJobId: string | null;
+  currentJob: { id: string; merchant: string; fromCategory: string; toCategory: string } | null;
+  currentStage: string;
+  currentMessage: string;
+  review: ServerBatchReview | null;
+  results: Record<string, ServerBatchResult>;
 }
 
 interface SnoopSyncPanelProps {
@@ -77,10 +104,22 @@ export function SnoopSyncPanel({
 
   // ADB & Emulator connection state
   const [devices, setDevices] = useState<AdbDeviceInfo[]>([]);
+  const [avds, setAvds] = useState<string[]>([]);
+  const [selectedAvd, setSelectedAvd] = useState<string>('');
   const [selectedSerial, setSelectedSerial] = useState<string>('emulator-5554');
   const [emulatorOnline, setEmulatorOnline] = useState<boolean>(false);
   const [checkingConnection, setCheckingConnection] = useState<boolean>(false);
+  const [startingEmulator, setStartingEmulator] = useState<boolean>(false);
   const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [launchingSnoop, setLaunchingSnoop] = useState<boolean>(false);
+  const [hasEnvPin, setHasEnvPin] = useState<boolean>(false);
+  const [snoopPin, setSnoopPin] = useState<string>(() => {
+    try {
+      return sessionStorage.getItem('budgeter.snoopPin') ?? '';
+    } catch {
+      return '';
+    }
+  });
 
   // Screen inspector state
   const [inspectOpen, setInspectOpen] = useState<boolean>(false);
@@ -89,18 +128,19 @@ export function SnoopSyncPanel({
     screenshotBase64: string | null;
     visibleLabels: string[];
     nodeCount: number;
+    message?: string;
     error?: string;
   } | null>(null);
 
-  // Queue & Batch execution state
+  // Queue & Background Batch execution state (driven by Vite /api/adb/batch/*)
   const [viewFilter, setViewFilter] = useState<QueueViewFilter>('pending');
   const [mode, setMode] = useState<SnoopExecutionMode>('review');
   const [selectedJobIds, setSelectedJobIds] = useState<Set<string>>(() => new Set());
-  const [isBatchRunning, setIsBatchRunning] = useState<boolean>(false);
-  const [reviewState, setReviewState] = useState<ReviewState | null>(null);
-  const [batchRemainingIds, setBatchRemainingIds] = useState<string[]>([]);
+  const [batchStatus, setBatchStatus] = useState<ServerBatchStatus | null>(null);
+  const [dismissedRunId, setDismissedRunId] = useState<string | null>(null);
   const [busyAction, setBusyAction] = useState<boolean>(false);
-  const stopRequestedRef = useRef<boolean>(false);
+  const jobsRef = useRef<SnoopSyncJob[]>(jobs);
+  jobsRef.current = jobs;
 
   const pendingJobs = useMemo(
     () => jobs.filter((j) => j.status !== 'done' && j.status !== 'skipped'),
@@ -151,13 +191,21 @@ export function SnoopSyncPanel({
       const data = (await res.json()) as {
         adbPath?: string;
         devices?: AdbDeviceInfo[];
+        avds?: string[];
         emulatorOnline?: boolean;
+        emulatorBooting?: boolean;
+        hasEnvPin?: boolean;
         error?: string;
       };
       const devs = data.devices ?? [];
       setDevices(devs);
+      const foundAvds = data.avds ?? [];
+      setAvds(foundAvds);
+      setSelectedAvd((curr) => (curr && foundAvds.includes(curr) ? curr : foundAvds[0] ?? ''));
       const online = Boolean(data.emulatorOnline);
       setEmulatorOnline(online);
+      setStartingEmulator(Boolean(data.emulatorBooting));
+      setHasEnvPin(Boolean(data.hasEnvPin));
       if (online) {
         setWalkthroughOpen(false);
         const firstOnline = devs.find((d) => d.state === 'device');
@@ -175,6 +223,100 @@ export function SnoopSyncPanel({
   useEffect(() => {
     void checkConnection();
   }, [checkConnection]);
+
+  const handlePinChange = (next: string) => {
+    const clean = next.replace(/\D/g, '').slice(0, 8);
+    setSnoopPin(clean);
+    try {
+      if (clean) sessionStorage.setItem('budgeter.snoopPin', clean);
+      else sessionStorage.removeItem('budgeter.snoopPin');
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const handleStartEmulator = async () => {
+    setStartingEmulator(true);
+    setConnectionError(null);
+    try {
+      const res = await fetch('/api/adb/start-emulator', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          adbPath,
+          serial: selectedSerial,
+          avdName: selectedAvd || undefined,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        serial?: string;
+        error?: string;
+      };
+      if (data.ok && data.serial) {
+        setSelectedSerial(data.serial);
+        setEmulatorOnline(true);
+        setWalkthroughOpen(false);
+        await checkConnection();
+      } else if (data.error) {
+        setConnectionError(data.error);
+      }
+    } catch (err) {
+      setConnectionError(err instanceof Error ? err.message : 'Failed to start emulator');
+    } finally {
+      setStartingEmulator(false);
+    }
+  };
+
+  const handleLaunchSnoop = async () => {
+    setLaunchingSnoop(true);
+    setInspectOpen(true);
+    setConnectionError(null);
+    try {
+      const res = await fetch('/api/adb/launch-snoop', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          adbPath,
+          serial: selectedSerial,
+          pin: snoopPin,
+          avdName: selectedAvd || undefined,
+          autoStartEmulator: true,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        stage?: string;
+        message?: string;
+        serial?: string;
+        emulatorStarted?: boolean;
+        screenshotBase64?: string | null;
+        visibleLabels?: string[];
+        nodeCount?: number;
+      };
+      if (data.serial && data.stage !== 'emulator') {
+        setSelectedSerial(data.serial);
+        setEmulatorOnline(true);
+        setWalkthroughOpen(false);
+      }
+      setInspectResult({
+        screenshotBase64: data.screenshotBase64 ?? null,
+        visibleLabels: data.visibleLabels ?? [],
+        nodeCount: data.nodeCount ?? 0,
+        message: data.ok ? data.message : undefined,
+        error: data.ok === false ? data.message : undefined,
+      });
+    } catch (err) {
+      setInspectResult({
+        screenshotBase64: null,
+        visibleLabels: [],
+        nodeCount: 0,
+        error: err instanceof Error ? err.message : 'Failed to launch Snoop',
+      });
+    } finally {
+      setLaunchingSnoop(false);
+    }
+  };
 
   const handleInspectScreen = async () => {
     setInspectOpen(true);
@@ -210,190 +352,151 @@ export function SnoopSyncPanel({
     }
   };
 
-  const processNextInBatch = useCallback(
-    async (queueIds: string[]) => {
-      if (stopRequestedRef.current || queueIds.length === 0) {
-        setIsBatchRunning(false);
-        setBatchRemainingIds([]);
-        setReviewState(null);
-        return;
+  const applyServerBatchState = useCallback(
+    (next: ServerBatchStatus) => {
+      setBatchStatus(next);
+      if (next.serial && next.status !== 'idle') {
+        setSelectedSerial(next.serial);
       }
 
-      const [nextId, ...rest] = queueIds;
-      const job = jobs.find((j) => j.id === nextId);
-      if (!job) {
-        await processNextInBatch(rest);
-        return;
-      }
-
-      setBatchRemainingIds(rest);
-      onUpdateJobMeta(job.id, { status: 'running', lastError: undefined });
-      setBusyAction(true);
-
-      try {
-        const prepRes = await fetch('/api/adb/prepare-job', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            adbPath,
-            serial: selectedSerial,
-            mode,
-            job,
-          }),
-        });
-        const prep = (await prepRes.json()) as {
-          ok: boolean;
-          stage: string;
-          message: string;
-          targetNode?: { bounds: UiBounds } | null;
-          screenshotBase64?: string | null;
-          visibleLabels?: string[];
-        };
-
-        // In Auto mode, confirm immediately if prepare succeeded cleanly
-        if (mode === 'auto' && prep.ok && prep.targetNode?.bounds) {
-          const confRes = await fetch('/api/adb/confirm-job', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              adbPath,
-              serial: selectedSerial,
-              job,
-              targetBounds: prep.targetNode.bounds,
-            }),
-          });
-          const conf = (await confRes.json()) as {
-            ok: boolean;
-            message: string;
-            screenshotBase64?: string | null;
-          };
-          if (conf.ok) {
-            onUpdateJobMeta(job.id, { status: 'done', lastError: undefined });
-            setBusyAction(false);
-            await processNextInBatch(rest);
-            return;
-          }
-          // Pause for human review if auto-confirm hit ambiguity
-          onUpdateJobMeta(job.id, { status: 'awaiting-review', lastError: conf.message });
-          setReviewState({
-            jobId: job.id,
-            stage: 'confirm-paused',
-            message: conf.message,
-            screenshotBase64: conf.screenshotBase64 ?? prep.screenshotBase64,
-            visibleLabels: prep.visibleLabels ?? [],
-            ok: false,
-          });
-          setBusyAction(false);
-          return;
+      const patches: Record<string, SnoopJobMeta> = {};
+      for (const [jobId, res] of Object.entries(next.results ?? {})) {
+        const existing = jobsRef.current.find((j) => j.id === jobId);
+        if (!existing) continue;
+        const nextErr = res.error ?? undefined;
+        if (existing.status !== res.status || existing.lastError !== nextErr) {
+          patches[jobId] = { status: res.status, lastError: nextErr };
         }
-
-        // Step & Review or Guided mode (or Auto fallback on ambiguity): pause for human confirmation
-        onUpdateJobMeta(job.id, { status: 'awaiting-review', lastError: undefined });
-        setReviewState({
-          jobId: job.id,
-          stage: prep.stage,
-          message: prep.message,
-          targetBounds: prep.targetNode?.bounds,
-          screenshotBase64: prep.screenshotBase64,
-          visibleLabels: prep.visibleLabels ?? [],
-          ok: prep.ok,
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Prepare failed';
-        onUpdateJobMeta(job.id, { status: 'failed', lastError: msg });
-        setReviewState({
-          jobId: job.id,
-          stage: 'error',
-          message: msg,
-          visibleLabels: [],
-          ok: false,
-        });
-      } finally {
-        setBusyAction(false);
+      }
+      if (Object.keys(patches).length > 0) {
+        onBatchUpdateJobMeta(patches);
       }
     },
-    [adbPath, jobs, mode, onUpdateJobMeta, selectedSerial],
+    [onBatchUpdateJobMeta],
   );
 
-  const handleStartBatch = (singleJobId?: string) => {
-    stopRequestedRef.current = false;
+  const pollBatchStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/adb/batch/status');
+      if (!res.ok) return;
+      const data = (await res.json()) as ServerBatchStatus;
+      applyServerBatchState(data);
+    } catch {
+      // ignore transient poll failures
+    }
+  }, [applyServerBatchState]);
+
+  useEffect(() => {
+    void pollBatchStatus();
+  }, [pollBatchStatus]);
+
+  const isBatchRunning =
+    batchStatus?.status === 'running' || batchStatus?.status === 'awaiting-review';
+
+  useEffect(() => {
+    if (!isBatchRunning) return;
+    const timer = setInterval(() => {
+      void pollBatchStatus();
+    }, 1200);
+    return () => clearInterval(timer);
+  }, [isBatchRunning, pollBatchStatus]);
+
+  const handleStartBatch = async (singleJobId?: string) => {
     const ids = singleJobId
       ? [singleJobId]
       : pendingJobs.filter((j) => selectedJobIds.has(j.id)).map((j) => j.id);
-    if (ids.length === 0) return;
-    setIsBatchRunning(true);
-    void processNextInBatch(ids);
-  };
+    const batchJobs = ids
+      .map((id) => jobs.find((j) => j.id === id))
+      .filter((j): j is SnoopSyncJob => Boolean(j));
+    if (batchJobs.length === 0) return;
 
-  const handleStopBatch = () => {
-    stopRequestedRef.current = true;
-    if (reviewState) {
-      onUpdateJobMeta(reviewState.jobId, { status: 'queued' });
-    }
-    setIsBatchRunning(false);
-    setBatchRemainingIds([]);
-    setReviewState(null);
-  };
-
-  const handleConfirmReview = async () => {
-    if (!reviewState) return;
-    const job = jobs.find((j) => j.id === reviewState.jobId);
-    if (!job) return;
-
+    setDismissedRunId(null);
+    setConnectionError(null);
     setBusyAction(true);
     try {
-      const res = await fetch('/api/adb/confirm-job', {
+      const res = await fetch('/api/adb/batch/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          jobs: batchJobs,
+          mode,
           adbPath,
           serial: selectedSerial,
-          job,
-          targetBounds: reviewState.targetBounds,
+          avdName: selectedAvd || undefined,
+          pin: snoopPin,
         }),
       });
       const data = (await res.json()) as {
-        ok: boolean;
-        message: string;
-        screenshotBase64?: string | null;
+        ok?: boolean;
+        error?: string;
+        state?: ServerBatchStatus;
       };
-      if (data.ok) {
-        onUpdateJobMeta(job.id, { status: 'done', lastError: undefined });
-        setReviewState(null);
-        setBusyAction(false);
-        await processNextInBatch(batchRemainingIds);
-      } else {
-        onUpdateJobMeta(job.id, { status: 'awaiting-review', lastError: data.message });
-        setReviewState((prev) =>
-          prev
-            ? {
-                ...prev,
-                ok: false,
-                message: data.message,
-                screenshotBase64: data.screenshotBase64 ?? prev.screenshotBase64,
-              }
-            : null,
-        );
-        setBusyAction(false);
+      if (data.state) {
+        applyServerBatchState(data.state);
+      }
+      if (data.ok === false && data.error) {
+        setConnectionError(data.error);
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Confirm failed';
-      setReviewState((prev) => (prev ? { ...prev, ok: false, message: msg } : null));
+      setConnectionError(err instanceof Error ? err.message : 'Failed to start background batch');
+    } finally {
       setBusyAction(false);
     }
   };
 
-  const handleMarkReviewedStatus = (status: SnoopSyncStatus) => {
-    if (!reviewState) return;
-    onUpdateJobMeta(reviewState.jobId, { status, lastError: undefined });
-    setReviewState(null);
-    void processNextInBatch(batchRemainingIds);
+  const sendBatchAction = async (
+    type: 'confirm' | 'mark-done' | 'skip' | 'retry',
+    includePin = false,
+  ) => {
+    setBusyAction(true);
+    try {
+      const res = await fetch('/api/adb/batch/action', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type,
+          pin: includePin ? snoopPin : undefined,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        state?: ServerBatchStatus;
+      };
+      if (data.state) {
+        applyServerBatchState(data.state);
+      }
+      if (data.ok === false && data.error) {
+        setConnectionError(data.error);
+      }
+    } catch (err) {
+      setConnectionError(err instanceof Error ? err.message : 'Batch action failed');
+    } finally {
+      setBusyAction(false);
+    }
   };
 
-  const handleRetryReview = () => {
-    if (!reviewState) return;
-    void processNextInBatch([reviewState.jobId, ...batchRemainingIds]);
+  const handleStopBatch = async () => {
+    setBusyAction(true);
+    try {
+      const res = await fetch('/api/adb/batch/stop', { method: 'POST' });
+      const data = (await res.json()) as { state?: ServerBatchStatus };
+      if (data.state) {
+        applyServerBatchState(data.state);
+      }
+    } catch {
+      // ignore stop errors
+    } finally {
+      setBusyAction(false);
+    }
   };
+
+  const handleConfirmReview = () => void sendBatchAction('confirm');
+
+  const handleMarkReviewedStatus = (status: SnoopSyncStatus) =>
+    void sendBatchAction(status === 'skipped' ? 'skip' : 'mark-done');
+
+  const handleRetryReview = () => void sendBatchAction('retry', true);
 
   const handleDownloadQueueJson = () => {
     const content = serializeSyncQueueJson(pendingJobs);
@@ -414,9 +517,22 @@ export function SnoopSyncPanel({
     onBatchUpdateJobMeta(patches);
   };
 
+  const reviewState = batchStatus?.status === 'awaiting-review' ? batchStatus.review : null;
   const activeReviewJob = reviewState
     ? jobs.find((j) => j.id === reviewState.jobId) ?? null
     : null;
+  const showBatchBanner =
+    Boolean(batchStatus) &&
+    batchStatus!.status !== 'idle' &&
+    batchStatus!.runId !== dismissedRunId &&
+    (batchStatus!.status === 'running' ||
+      batchStatus!.status === 'completed' ||
+      batchStatus!.status === 'stopped' ||
+      batchStatus!.status === 'error');
+  const etaSeconds =
+    batchStatus?.avgJobMs && batchStatus.remainingCount > 0
+      ? Math.max(1, Math.round((batchStatus.avgJobMs * batchStatus.remainingCount) / 1000))
+      : null;
 
   const selectedPendingCount = pendingJobs.filter((j) => selectedJobIds.has(j.id)).length;
 
@@ -625,6 +741,57 @@ export function SnoopSyncPanel({
                 )}
               </select>
             </div>
+
+            {avds.length > 0 && (
+              <div className="w-52">
+                <label className="mb-1 block text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  Android AVD
+                </label>
+                <select
+                  aria-label="Android Virtual Device"
+                  value={selectedAvd}
+                  onChange={(e) => setSelectedAvd(e.target.value)}
+                  className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-800 focus:border-emerald-500 focus:outline-none dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200"
+                >
+                  {avds.map((a) => (
+                    <option key={a} value={a}>
+                      {a}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div className="w-40">
+              <div className="mb-1 flex items-center justify-between gap-1">
+                <label className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  {hasEnvPin ? 'Snoop PIN' : 'Snoop PIN (session)'}
+                </label>
+                {hasEnvPin && (
+                  <span
+                    className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-emerald-600 dark:text-emerald-400"
+                    title="Loaded from SNOOP_PIN in .env.local unless overridden here"
+                  >
+                    .env.local
+                  </span>
+                )}
+              </div>
+              <input
+                type="password"
+                inputMode="numeric"
+                maxLength={8}
+                autoComplete="off"
+                value={snoopPin}
+                onChange={(e) => handlePinChange(e.target.value)}
+                placeholder={hasEnvPin ? 'From .env.local' : 'Enter 5-digit PIN'}
+                title={
+                  hasEnvPin
+                    ? 'SNOOP_PIN from .env.local is used automatically; type here to override for this session'
+                    : '5-digit Snoop PIN (stored in sessionStorage only — passed to emulator to unlock Snoop)'
+                }
+                className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs text-slate-800 focus:border-emerald-500 focus:bg-white focus:outline-none dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200"
+              />
+            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -640,7 +807,13 @@ export function SnoopSyncPanel({
                   emulatorOnline ? 'bg-emerald-500' : 'bg-amber-500'
                 }`}
               />
-              {emulatorOnline ? `${selectedSerial} online` : 'Emulator not detected'}
+              {emulatorOnline
+                ? `${selectedSerial} online`
+                : startingEmulator
+                  ? 'Booting emulator…'
+                  : avds.length > 0
+                    ? 'Offline (auto-starts on Run)'
+                    : 'Emulator not detected'}
             </span>
 
             <button
@@ -650,6 +823,28 @@ export function SnoopSyncPanel({
             >
               <RefreshCw className={`h-3.5 w-3.5 ${checkingConnection ? 'animate-spin' : ''}`} />
               Test Connection
+            </button>
+
+            {!emulatorOnline && avds.length > 0 && (
+              <button
+                onClick={() => void handleStartEmulator()}
+                disabled={startingEmulator}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-600 hover:bg-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-40 dark:text-emerald-400"
+                title={`Boot ${selectedAvd || 'emulator'} in the background`}
+              >
+                <Play className="h-3.5 w-3.5" />
+                {startingEmulator ? 'Booting…' : 'Start Emulator'}
+              </button>
+            )}
+
+            <button
+              onClick={() => void handleLaunchSnoop()}
+              disabled={(!emulatorOnline && avds.length === 0) || launchingSnoop}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-medium text-white shadow-sm hover:bg-emerald-600 disabled:cursor-not-allowed disabled:opacity-40"
+              title="Auto-start emulator if needed, open Snoop, and unlock with session PIN"
+            >
+              <Smartphone className="h-3.5 w-3.5" />
+              {launchingSnoop ? 'Opening…' : 'Open Snoop'}
             </button>
 
             <button
@@ -699,6 +894,11 @@ export function SnoopSyncPanel({
               <div className="mb-2 text-xs font-semibold text-slate-700 dark:text-slate-200">
                 Accessibility Labels Detected ({inspectResult.nodeCount} UI nodes)
               </div>
+              {inspectResult.message && (
+                <p className="mb-2 text-xs text-emerald-600 dark:text-emerald-400">
+                  {inspectResult.message}
+                </p>
+              )}
               {inspectResult.error && (
                 <p className="mb-2 text-xs text-rose-500">{inspectResult.error}</p>
               )}
@@ -717,7 +917,92 @@ export function SnoopSyncPanel({
         )}
       </div>
 
-      {/* 3. Active Human-in-the-Loop Review Card (shown while running/reviewing) */}
+      {/* 3a. Server-Side Background Batch Banner */}
+      {showBatchBanner && batchStatus && (
+        <div
+          className={`rounded-xl border p-4 shadow-sm ${
+            batchStatus.status === 'running'
+              ? 'border-indigo-500/40 bg-indigo-500/5 dark:bg-indigo-950/20'
+              : batchStatus.status === 'completed'
+                ? 'border-emerald-500/40 bg-emerald-500/5 dark:bg-emerald-950/20'
+                : 'border-amber-500/40 bg-amber-500/5 dark:bg-amber-950/20'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-semibold text-slate-900 dark:text-white">
+                  {batchStatus.status === 'running'
+                    ? 'Background Batch Running on Local Server'
+                    : batchStatus.status === 'completed'
+                      ? 'Background Batch Completed'
+                      : batchStatus.status === 'stopped'
+                        ? 'Background Batch Stopped'
+                        : 'Background Batch Error'}
+                </span>
+                <span className="rounded-full bg-slate-200/80 px-2 py-0.5 font-mono text-[11px] text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                  {batchStatus.completedCount} / {batchStatus.totalJobs} done
+                </span>
+                {batchStatus.avgJobMs !== null && (
+                  <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 font-mono text-[11px] text-emerald-700 dark:text-emerald-300">
+                    ~{(batchStatus.avgJobMs / 1000).toFixed(1)}s/job
+                    {etaSeconds !== null ? ` · ~${etaSeconds}s left` : ''}
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-slate-600 dark:text-slate-300">
+                {batchStatus.currentJob ? `${batchStatus.currentJob.merchant}: ` : ''}
+                {batchStatus.currentMessage}
+                {batchStatus.status === 'running' && (
+                  <span className="ml-2 text-slate-400">
+                    (Safe to switch tabs or close this browser tab)
+                  </span>
+                )}
+              </p>
+            </div>
+
+            {batchStatus.status === 'running' ? (
+              <button
+                onClick={() => void handleStopBatch()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-rose-500 px-3 py-1.5 text-xs font-medium text-white shadow-sm hover:bg-rose-600"
+              >
+                <Square className="h-3.5 w-3.5" />
+                Stop Batch
+              </button>
+            ) : (
+              <button
+                onClick={() => setDismissedRunId(batchStatus.runId)}
+                className="rounded-lg border border-slate-200 px-2.5 py-1 text-xs text-slate-500 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                Dismiss
+              </button>
+            )}
+          </div>
+          {batchStatus.totalJobs > 0 && (
+            <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+              <div
+                className={`h-full transition-all duration-300 ${
+                  batchStatus.status === 'error' ? 'bg-rose-500' : 'bg-emerald-500'
+                }`}
+                style={{
+                  width: `${Math.min(
+                    100,
+                    Math.round(
+                      ((batchStatus.completedCount +
+                        batchStatus.failedCount +
+                        batchStatus.skippedCount) /
+                        batchStatus.totalJobs) *
+                        100,
+                    ),
+                  )}%`,
+                }}
+              />
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 3b. Active Human-in-the-Loop Review Card (shown when paused for review) */}
       {activeReviewJob && reviewState && (
         <div className="rounded-xl border-2 border-indigo-500/60 bg-white p-5 shadow-md dark:bg-slate-900">
           <div className="flex flex-wrap items-start justify-between gap-4">
@@ -725,7 +1010,8 @@ export function SnoopSyncPanel({
               <div className="flex items-center gap-2">
                 <span className="inline-flex items-center gap-1 rounded-full bg-indigo-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-indigo-600 dark:text-indigo-400">
                   <Sparkles className="h-3 w-3" />
-                  Human Review Required · {batchRemainingIds.length} remaining in batch
+                  Human Review Required · {Math.max(0, (batchStatus?.remainingCount ?? 1) - 1)}{' '}
+                  remaining in batch
                 </span>
                 <span className="font-mono text-[11px] text-slate-400">
                   stage: {reviewState.stage}
@@ -758,6 +1044,23 @@ export function SnoopSyncPanel({
                 )}
                 <span>{reviewState.message}</span>
               </div>
+              {!reviewState.ok && reviewState.stage === 'locked' && (
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <input
+                    type="password"
+                    inputMode="numeric"
+                    maxLength={8}
+                    autoComplete="off"
+                    value={snoopPin}
+                    onChange={(e) => handlePinChange(e.target.value)}
+                    placeholder="Enter 5-digit PIN"
+                    className="w-40 rounded-lg border border-amber-400/70 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-800 focus:border-indigo-500 focus:outline-none dark:border-amber-500/50 dark:bg-slate-950 dark:text-slate-200"
+                  />
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Session-only PIN, then click <strong>Retry Prepare</strong>
+                  </span>
+                </div>
+              )}
             </div>
 
             {reviewState.screenshotBase64 && (
@@ -807,7 +1110,7 @@ export function SnoopSyncPanel({
             </button>
 
             <button
-              onClick={handleStopBatch}
+              onClick={() => void handleStopBatch()}
               className="ml-auto inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 px-3 py-2 text-xs font-medium text-rose-600 hover:bg-rose-500/10 dark:text-rose-400"
             >
               <Square className="h-3.5 w-3.5" />
@@ -857,7 +1160,7 @@ export function SnoopSyncPanel({
 
             {isBatchRunning ? (
               <button
-                onClick={handleStopBatch}
+                onClick={() => void handleStopBatch()}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-rose-500 px-3 py-1.5 text-xs font-medium text-white shadow-sm hover:bg-rose-600"
               >
                 <Square className="h-3.5 w-3.5" />
@@ -865,13 +1168,15 @@ export function SnoopSyncPanel({
               </button>
             ) : (
               <button
-                disabled={!emulatorOnline || selectedPendingCount === 0}
-                onClick={() => handleStartBatch()}
+                disabled={(!emulatorOnline && avds.length === 0) || selectedPendingCount === 0}
+                onClick={() => void handleStartBatch()}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-medium text-white shadow-sm transition-colors hover:bg-emerald-600 disabled:cursor-not-allowed disabled:opacity-40"
                 title={
                   emulatorOnline
                     ? 'Execute selected jobs on the emulator with human review'
-                    : 'Start emulator-5554 and click Test Connection first'
+                    : avds.length > 0
+                      ? `Will auto-start ${selectedAvd || 'emulator'} and run selected jobs`
+                      : 'No emulator AVD found — start emulator-5554 and click Test Connection first'
                 }
               >
                 <Play className="h-3.5 w-3.5" />
@@ -1085,10 +1390,10 @@ export function SnoopSyncPanel({
                           {!isTerminal ? (
                             <>
                               <button
-                                disabled={!emulatorOnline || isBatchRunning}
+                                disabled={(!emulatorOnline && avds.length === 0) || isBatchRunning}
                                 onClick={() => handleStartBatch(job.id)}
                                 className="inline-flex items-center gap-1 rounded bg-emerald-500 px-2 py-1 text-[11px] font-medium text-white hover:bg-emerald-600 disabled:cursor-not-allowed disabled:opacity-35"
-                                title="Run this job in Snoop"
+                                title="Run this job in Snoop (auto-starts emulator if needed)"
                               >
                                 <Play className="h-3 w-3" />
                                 Run

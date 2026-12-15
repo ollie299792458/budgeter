@@ -7,7 +7,7 @@ Guidance for AI coding agents working in `the Budgeter repository`.
 - **Dev-only server middleware (`vite.config.ts`)**: Serves `data/transactions.csv` via `/api/local-csv`, proxies Gemini category suggestions via `/api/gemini-suggest`, and bridges to Windows `adb.exe` via `/api/adb/*`. Keep Node-only imports (`node:child_process`, `scripts/lib/snoopAdb.mjs`) strictly inside `vite.config.ts` and `scripts/` — never import them from `src/` so `vite build` remains browser-clean.
 - **Sensitive files (never commit)**:
   - `data/transactions.csv` (`*.csv`, `*.CSV` in `.gitignore`)
-  - `.env.local` (`*.local` in `.gitignore`, holds `GEMINI_API_KEY`)
+  - `.env.local` (`*.local` in `.gitignore`, holds `GEMINI_API_KEY` and optional `SNOOP_PIN`)
 - **`.gitignore` gotcha**: Anchor Python `lib/` / `lib64/` rules to `/lib/` and `/lib64/` so subdirectories like `scripts/lib/` are tracked cleanly.
 
 ## 2. WSL2 + Windows Environment Quirks
@@ -30,14 +30,15 @@ Guidance for AI coding agents working in `the Budgeter repository`.
 - **Two-tier inference**: Run deterministic local history matching (`buildHistoricalSuggestions`) first before sending remaining `General` rows to Gemini.
 
 ## 5. Snoop Android Emulator Automation (`scripts/lib/snoopAdb.mjs`)
-- **Emulator setup**: Snoop works in a Windows Android Studio **Medium Phone (API 35 with Google Play)** emulator with WHPX enabled. Bridge WSL directly to Windows' `adb.exe` (`/mnt/c/Users/<username>/AppData/Local/Android/Sdk/platform-tools/adb.exe`) on `emulator-5554`.
-- **TypeScript `.mjs` declarations**: TypeScript with `moduleResolution: "bundler"` expects `.d.mts` (`scripts/lib/snoopAdb.d.mts`), not `.d.ts`, for `.mjs` imports.
-- **XML entities**: Android `uiautomator` serializes `&` as `&amp;` (affecting `Home & Family` and `Health & Beauty`). Always unescape XML entities before matching labels.
-- **Snoop "All Transactions" UI navigation**:
-  - Month carousel (`Sep | Oct | Nov`) sits in the upper ~16%–38% band with the active pill centered near `50%` X.
-  - **Step months by tapping the adjacent pill** (`activeIdx - 1` left for older months, `activeIdx + 1` right for newer months) in a batched `tapRepeat` shell call rather than horizontal swiping, then verify with one UI dump.
-  - **Scroll & disambiguate rows**: Scroll vertically and pair `merchant` + `£` amount (plus `accountName` when present) on the same horizontal band (`|dy| <= 130px`) so duplicate merchants (e.g. `ASDA £26.04` vs `ASDA £2.20`) aren't confused.
-  - **ADB performance**: Combine `uiautomator dump` + `cat` into a single `adb exec-out sh -c` invocation (`dumpUiXml`) to halve WSL→Windows process spawn latency.
+- **Emulator setup & auto-start**: Snoop runs in a Windows Android Studio **Medium Phone (with Google Play, WHPX)** emulator (`Medium_Phone_API_37.0`). Bridge WSL directly to Windows' `adb.exe` (`/mnt/c/Users/<username>/AppData/Local/Android/Sdk/platform-tools/adb.exe`) on `emulator-5554`. `ensureEmulatorRunning` auto-boots the AVD detached if offline (`launchSnoop`, `prepareSnoopJob`, `scripts/snoop-sync.mjs`).
+- **Launch & PIN unlock**: Launch Snoop with `cmd package resolve-activity --brief app.snoop` + `am start -n <component>` (never `monkey`, which hangs on API 35/37). `vite.config.ts` and `scripts/snoop-sync.mjs` read optional `SNOOP_PIN` from `.env.local` (never logged or returned via `/api/adb/status`, which only exposes `hasEnvPin`), falling back to the session-only frontend PIN input; `unlockSnoopWithPin` handles Snoop's Compose `pin_dot_view` keypad via keyevents and `dismissSnoopOverlays` closes post-PIN promo screens (`Skip`).
+- **Fast UI dumping (`scripts/lib/FastUiDump.java` → `scripts/lib/fast-ui-dump.dex`)**: Snoop's `All Transactions` emits `TYPE_WINDOW_CONTENT_CHANGED` every ~100ms, causing stock `uiautomator dump` to hang (`ERROR: could not get idle state.`). `dumpUiXml` prefers `FastUiDump --server 17389` over `adb forward tcp:17389 tcp:17389` (~68ms/dump once warm vs ~6–12s one-shot), falling back cleanly to one-shot `FastUiDump` and `rm -f` + `uiautomator dump`.
+- **Search-first, month stepping & Snoop UI guards**:
+  - **Search-first + reuse**: `searchTransactionInSnoop` uses `Transaction search` (`search_field`) across payday-cycle months and reuses the open search field across consecutive batch jobs (`keepSearchOpen: true`, `clear input`), excluding `EditText` nodes in `findTransactionRowNode`.
+  - **Tab disambiguation & overflow bounds**: Snoop's `Spending` tab also renders `app.snoop:id/item_picker_list_item` month pills — always use `isAllTransactionsScreen` to verify `All Transactions`, step only 1 adjacent pill per tap (`1.8s` spacing, `2s` settle), and use `getScreenExtent` without overflowing `y2 > 3200` Compose wrappers inflating `maxY`.
+  - **Two-step bulk confirmation**: `All N transactions` triggers a second confirmation dialog (`"Are you sure you want to recategorise ..."` → `"Yes, I'm sure"`), handled via `findRecategoriseScopeButton` and `findRecategoriseFinalConfirmButton` (resolving Compose clickable parent cards).
+- **Server-side background queue (`scripts/lib/snoopBatchRunner.mjs`, `/api/adb/batch/*`)**: Batch execution lives in Node inside `vite.config.ts` so `auto` batches keep running across tab switches or closed browser tabs (~15–17s/job live) and pause cleanly in `awaiting-review` with screenshots on ambiguity.
+- **TypeScript `.mjs` declarations & XML entities**: TypeScript `moduleResolution: "bundler"` requires `.d.mts` (`scripts/lib/snoopAdb.d.mts`, `scripts/lib/snoopBatchRunner.d.mts`), and XML entities (`&amp;` in `Home & Family` / `Health & Beauty`) must always be unescaped before matching.
 
 ## 6. Verification Commands
 ```bash

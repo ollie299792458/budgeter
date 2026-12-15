@@ -5,7 +5,7 @@ import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 import {
   confirmSnoopJob,
-  listDevices,
+  ensureEmulatorRunning,
   prepareSnoopJob,
   resolveAdbBinary,
 } from './lib/snoopAdb.mjs';
@@ -15,17 +15,41 @@ function parseArgs(argv) {
     queue: '',
     device: 'emulator-5554',
     adb: '',
+    avd: '',
+    pin: '',
     mode: 'review',
+    autoStartEmulator: true,
   };
   for (let i = 2; i < argv.length; i++) {
     const flag = argv[i];
     if (flag === '--queue' && argv[i + 1]) args.queue = argv[++i];
     else if (flag === '--device' && argv[i + 1]) args.device = argv[++i];
     else if (flag === '--adb' && argv[i + 1]) args.adb = argv[++i];
+    else if (flag === '--avd' && argv[i + 1]) args.avd = argv[++i];
+    else if (flag === '--pin' && argv[i + 1]) args.pin = argv[++i];
     else if (flag === '--mode' && argv[i + 1]) args.mode = argv[++i];
+    else if (flag === '--no-start-emulator') args.autoStartEmulator = false;
     else if (flag === '--help' || flag === '-h') args.help = true;
   }
   return args;
+}
+
+function loadEnvSnoopPin() {
+  if (process.env.SNOOP_PIN && process.env.SNOOP_PIN.trim()) {
+    return process.env.SNOOP_PIN.trim();
+  }
+  try {
+    const envPath = path.resolve(process.cwd(), '.env.local');
+    if (!fs.existsSync(envPath)) return '';
+    const lines = fs.readFileSync(envPath, 'utf8').split(/\r?\n/);
+    for (const line of lines) {
+      const m = /^\s*SNOOP_PIN\s*=\s*(.+?)\s*$/.exec(line);
+      if (m) return m[1].replace(/^['"]|['"]$/g, '').trim();
+    }
+  } catch {
+    // ignore env read failures
+  }
+  return '';
 }
 
 function saveProgress(progressPath, data) {
@@ -42,9 +66,12 @@ Usage:
   node scripts/snoop-sync.mjs --queue <snoop-sync-queue.json> [options]
 
 Options:
-  --device <serial>   ADB device serial (default: emulator-5554)
-  --adb <path>        Path to adb / adb.exe (auto-detects Windows adb.exe in WSL)
-  --mode <mode>       review (default) | guided | auto
+  --device <serial>     ADB device serial (default: emulator-5554)
+  --adb <path>          Path to adb / adb.exe (auto-detects Windows adb.exe in WSL)
+  --avd <name>          AVD name to auto-start if emulator is offline
+  --pin <digits>        Snoop PIN (falls back to SNOOP_PIN env var or .env.local)
+  --no-start-emulator   Fail instead of auto-starting the emulator if offline
+  --mode <mode>         review (default) | guided | auto
 `);
     process.exit(opts.help ? 0 : 1);
   }
@@ -66,15 +93,23 @@ Options:
   }
 
   const adbPath = resolveAdbBinary(opts.adb);
+  const snoopPin = opts.pin.trim() || loadEnvSnoopPin();
   console.log(`Using ADB: ${adbPath}`);
-  const devices = await listDevices(adbPath);
-  const targetDevice = devices.find((d) => d.serial === opts.device);
-  if (!targetDevice || targetDevice.state !== 'device') {
-    console.error(
-      `Device "${opts.device}" is not online. Connected devices:`,
-      devices.length ? devices : 'none',
-    );
-    process.exit(1);
+
+  if (opts.autoStartEmulator) {
+    console.log('Checking Android emulator (auto-starting if offline)...');
+    const bootRes = await ensureEmulatorRunning(adbPath, {
+      serial: opts.device,
+      avdName: opts.avd,
+    });
+    if (!bootRes.ok) {
+      console.error(`Failed to ensure emulator is running: ${bootRes.error}`);
+      process.exit(1);
+    }
+    opts.device = bootRes.serial;
+    if (bootRes.started) {
+      console.log(`Started emulator "${bootRes.avdName}" on ${opts.device}.`);
+    }
   }
 
   console.log(
@@ -94,7 +129,14 @@ Options:
         `[${idx + 1}/${jobs.length}] ${job.merchant} | ${job.fromCategory} -> ${job.toCategory} | ${job.scope} (${job.txIds.length} txns)`,
       );
 
-      const prep = await prepareSnoopJob(adbPath, opts.device, job, opts.mode);
+      const prep = await prepareSnoopJob(
+        adbPath,
+        opts.device,
+        job,
+        opts.mode,
+        snoopPin,
+        { avdName: opts.avd, autoStartEmulator: opts.autoStartEmulator },
+      );
       console.log(`  Stage [${prep.stage}]: ${prep.message}`);
 
       if (opts.mode === 'auto' && prep.ok && prep.targetNode) {
