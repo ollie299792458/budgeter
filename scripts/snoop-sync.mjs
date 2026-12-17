@@ -16,7 +16,6 @@ function parseArgs(argv) {
     device: 'emulator-5554',
     adb: '',
     avd: '',
-    pin: '',
     mode: 'review',
     autoStartEmulator: true,
   };
@@ -26,7 +25,6 @@ function parseArgs(argv) {
     else if (flag === '--device' && argv[i + 1]) args.device = argv[++i];
     else if (flag === '--adb' && argv[i + 1]) args.adb = argv[++i];
     else if (flag === '--avd' && argv[i + 1]) args.avd = argv[++i];
-    else if (flag === '--pin' && argv[i + 1]) args.pin = argv[++i];
     else if (flag === '--mode' && argv[i + 1]) args.mode = argv[++i];
     else if (flag === '--no-start-emulator') args.autoStartEmulator = false;
     else if (flag === '--help' || flag === '-h') args.help = true;
@@ -69,7 +67,6 @@ Options:
   --device <serial>     ADB device serial (default: emulator-5554)
   --adb <path>          Path to adb / adb.exe (auto-detects Windows adb.exe in WSL)
   --avd <name>          AVD name to auto-start if emulator is offline
-  --pin <digits>        Snoop PIN (falls back to SNOOP_PIN env var or .env.local)
   --no-start-emulator   Fail instead of auto-starting the emulator if offline
   --mode <mode>         review (default) | guided | auto
 `);
@@ -93,7 +90,7 @@ Options:
   }
 
   const adbPath = resolveAdbBinary(opts.adb);
-  const snoopPin = opts.pin.trim() || loadEnvSnoopPin();
+  const snoopPin = loadEnvSnoopPin();
   console.log(`Using ADB: ${adbPath}`);
 
   if (opts.autoStartEmulator) {

@@ -836,8 +836,8 @@ export async function launchSnoop(adbPath, serial, pin = '', options = {}) {
         stage: 'locked',
         message:
           cleanPin.length >= 4
-            ? 'Snoop is still on the PIN screen. Verify your Snoop PIN or unlock manually in the emulator.'
-            : 'Snoop is on the PIN screen. Enter your Snoop PIN in the session-only PIN box (or unlock in the emulator) and retry.',
+            ? 'Snoop is still on the PIN screen. Verify SNOOP_PIN in .env.local or unlock manually in the emulator.'
+            : 'Snoop is on the PIN screen. Add SNOOP_PIN to .env.local (and restart npm run dev) or unlock Snoop manually in the emulator, then retry.',
         serial: activeSerial,
         emulatorStarted,
         nodes,

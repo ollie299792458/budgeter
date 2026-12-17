@@ -339,14 +339,12 @@ Rules:
           const body = await readJsonBody<{
             adbPath?: string;
             serial?: string;
-            pin?: string;
             avdName?: string;
             autoStartEmulator?: boolean;
           }>(req);
           const adbPath = resolveAdbBinary(body.adbPath);
           const serial = body.serial?.trim() || 'emulator-5554';
-          const effectivePin = (body.pin ?? '').trim() || envSnoopPin;
-          const result = await launchSnoop(adbPath, serial, effectivePin, {
+          const result = await launchSnoop(adbPath, serial, envSnoopPin, {
             avdName: body.avdName?.trim(),
             autoStartEmulator: body.autoStartEmulator,
           });
@@ -388,7 +386,6 @@ Rules:
             adbPath?: string;
             serial?: string;
             mode?: string;
-            pin?: string;
             avdName?: string;
             autoStartEmulator?: boolean;
             job: {
@@ -404,13 +401,12 @@ Rules:
           }>(req);
           const adbPath = resolveAdbBinary(body.adbPath);
           const serial = body.serial?.trim() || 'emulator-5554';
-          const effectivePin = (body.pin ?? '').trim() || envSnoopPin;
           const result = await prepareSnoopJob(
             adbPath,
             serial,
             body.job,
             body.mode ?? 'review',
-            effectivePin,
+            envSnoopPin,
             {
               avdName: body.avdName?.trim(),
               autoStartEmulator: body.autoStartEmulator,
@@ -482,16 +478,14 @@ Rules:
             adbPath?: string;
             serial?: string;
             avdName?: string;
-            pin?: string;
           }>(req);
-          const effectivePin = (body.pin ?? '').trim() || envSnoopPin;
           const result = batchRunner.start({
             jobs: body.jobs,
             mode: body.mode ?? 'review',
             adbPath: body.adbPath ?? '',
             serial: body.serial?.trim() || 'emulator-5554',
             avdName: body.avdName?.trim() || '',
-            pin: effectivePin,
+            pin: envSnoopPin,
           });
           if (!result.ok) res.statusCode = 409;
           res.end(JSON.stringify(result));
@@ -516,12 +510,10 @@ Rules:
         try {
           const body = await readJsonBody<{
             type: 'confirm' | 'mark-done' | 'skip' | 'retry';
-            pin?: string;
           }>(req);
-          const effectivePin = (body.pin ?? '').trim() || envSnoopPin;
           const result = batchRunner.action({
             type: body.type,
-            pin: body.type === 'retry' ? effectivePin : undefined,
+            pin: body.type === 'retry' ? envSnoopPin : undefined,
           });
           if (!result.ok) res.statusCode = 409;
           res.end(JSON.stringify(result));

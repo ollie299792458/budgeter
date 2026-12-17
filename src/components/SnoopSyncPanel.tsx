@@ -113,13 +113,6 @@ export function SnoopSyncPanel({
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [launchingSnoop, setLaunchingSnoop] = useState<boolean>(false);
   const [hasEnvPin, setHasEnvPin] = useState<boolean>(false);
-  const [snoopPin, setSnoopPin] = useState<string>(() => {
-    try {
-      return sessionStorage.getItem('budgeter.snoopPin') ?? '';
-    } catch {
-      return '';
-    }
-  });
 
   // Screen inspector state
   const [inspectOpen, setInspectOpen] = useState<boolean>(false);
@@ -224,17 +217,6 @@ export function SnoopSyncPanel({
     void checkConnection();
   }, [checkConnection]);
 
-  const handlePinChange = (next: string) => {
-    const clean = next.replace(/\D/g, '').slice(0, 8);
-    setSnoopPin(clean);
-    try {
-      if (clean) sessionStorage.setItem('budgeter.snoopPin', clean);
-      else sessionStorage.removeItem('budgeter.snoopPin');
-    } catch {
-      // ignore storage errors
-    }
-  };
-
   const handleStartEmulator = async () => {
     setStartingEmulator(true);
     setConnectionError(null);
@@ -279,7 +261,6 @@ export function SnoopSyncPanel({
         body: JSON.stringify({
           adbPath,
           serial: selectedSerial,
-          pin: snoopPin,
           avdName: selectedAvd || undefined,
           autoStartEmulator: true,
         }),
@@ -423,7 +404,6 @@ export function SnoopSyncPanel({
           adbPath,
           serial: selectedSerial,
           avdName: selectedAvd || undefined,
-          pin: snoopPin,
         }),
       });
       const data = (await res.json()) as {
@@ -444,19 +424,13 @@ export function SnoopSyncPanel({
     }
   };
 
-  const sendBatchAction = async (
-    type: 'confirm' | 'mark-done' | 'skip' | 'retry',
-    includePin = false,
-  ) => {
+  const sendBatchAction = async (type: 'confirm' | 'mark-done' | 'skip' | 'retry') => {
     setBusyAction(true);
     try {
       const res = await fetch('/api/adb/batch/action', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          type,
-          pin: includePin ? snoopPin : undefined,
-        }),
+        body: JSON.stringify({ type }),
       });
       const data = (await res.json()) as {
         ok?: boolean;
@@ -496,7 +470,7 @@ export function SnoopSyncPanel({
   const handleMarkReviewedStatus = (status: SnoopSyncStatus) =>
     void sendBatchAction(status === 'skipped' ? 'skip' : 'mark-done');
 
-  const handleRetryReview = () => void sendBatchAction('retry', true);
+  const handleRetryReview = () => void sendBatchAction('retry');
 
   const handleDownloadQueueJson = () => {
     const content = serializeSyncQueueJson(pendingJobs);
@@ -762,39 +736,24 @@ export function SnoopSyncPanel({
               </div>
             )}
 
-            <div className="w-40">
-              <div className="mb-1 flex items-center justify-between gap-1">
-                <label className="text-[11px] font-medium uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  {hasEnvPin ? 'Snoop PIN' : 'Snoop PIN (session)'}
-                </label>
-                {hasEnvPin && (
-                  <span
-                    className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-emerald-600 dark:text-emerald-400"
-                    title="Loaded from SNOOP_PIN in .env.local unless overridden here"
-                  >
-                    .env.local
-                  </span>
-                )}
-              </div>
-              <input
-                type="password"
-                inputMode="numeric"
-                maxLength={8}
-                autoComplete="off"
-                value={snoopPin}
-                onChange={(e) => handlePinChange(e.target.value)}
-                placeholder={hasEnvPin ? 'From .env.local' : 'Enter 5-digit PIN'}
-                title={
-                  hasEnvPin
-                    ? 'SNOOP_PIN from .env.local is used automatically; type here to override for this session'
-                    : '5-digit Snoop PIN (stored in sessionStorage only — passed to emulator to unlock Snoop)'
-                }
-                className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-mono text-xs text-slate-800 focus:border-emerald-500 focus:bg-white focus:outline-none dark:border-slate-800 dark:bg-slate-950 dark:text-slate-200"
-              />
-            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
+            <span
+              className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium ${
+                hasEnvPin
+                  ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                  : 'bg-amber-500/15 text-amber-600 dark:text-amber-400'
+              }`}
+              title={
+                hasEnvPin
+                  ? 'SNOOP_PIN loaded server-side from .env.local'
+                  : 'Add SNOOP_PIN=<digits> to .env.local and restart npm run dev, or unlock Snoop manually in the emulator'
+              }
+            >
+              {hasEnvPin ? 'PIN: .env.local' : 'No SNOOP_PIN in .env.local'}
+            </span>
+
             <span
               className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium ${
                 emulatorOnline
@@ -841,7 +800,7 @@ export function SnoopSyncPanel({
               onClick={() => void handleLaunchSnoop()}
               disabled={(!emulatorOnline && avds.length === 0) || launchingSnoop}
               className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-medium text-white shadow-sm hover:bg-emerald-600 disabled:cursor-not-allowed disabled:opacity-40"
-              title="Auto-start emulator if needed, open Snoop, and unlock with session PIN"
+              title="Auto-start emulator if needed, open Snoop, and unlock using SNOOP_PIN from .env.local"
             >
               <Smartphone className="h-3.5 w-3.5" />
               {launchingSnoop ? 'Opening…' : 'Open Snoop'}
@@ -1045,21 +1004,11 @@ export function SnoopSyncPanel({
                 <span>{reviewState.message}</span>
               </div>
               {!reviewState.ok && reviewState.stage === 'locked' && (
-                <div className="mt-2 flex flex-wrap items-center gap-2">
-                  <input
-                    type="password"
-                    inputMode="numeric"
-                    maxLength={8}
-                    autoComplete="off"
-                    value={snoopPin}
-                    onChange={(e) => handlePinChange(e.target.value)}
-                    placeholder="Enter 5-digit PIN"
-                    className="w-40 rounded-lg border border-amber-400/70 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-800 focus:border-indigo-500 focus:outline-none dark:border-amber-500/50 dark:bg-slate-950 dark:text-slate-200"
-                  />
-                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                    Session-only PIN, then click <strong>Retry Prepare</strong>
-                  </span>
-                </div>
+                <p className="mt-2 text-xs text-slate-500 dark:text-slate-400">
+                  Set <code>SNOOP_PIN</code> in <code>.env.local</code> (and restart{' '}
+                  <code>npm run dev</code>) or unlock Snoop manually in the emulator, then click{' '}
+                  <strong>Retry Prepare</strong>.
+                </p>
               )}
             </div>
 
