@@ -21,6 +21,7 @@ import {
   findTransactionRowNode,
   isAllTransactionsScreen,
   isPinScreen,
+  isSnoopSessionErrorScreen,
   isTransactionSearchScreen,
   parseUiNodes as parseAdbUiNodes,
   resolveEmulatorBinary,
@@ -203,15 +204,25 @@ describe('Snoop sync queue & UIAutomator utilities', () => {
         <node text="Skip" content-desc="" resource-id="" clickable="true" bounds="[400,2060][680,2160]" />
       </hierarchy>
     `;
-    const homeXml = `
+    const homeWithCloseXml = `
       <hierarchy rotation="0">
         <node text="All transactions" content-desc="" resource-id="" clickable="true" bounds="[80,960][460,1060]" />
-        <node text="Skip" content-desc="" resource-id="" clickable="true" bounds="[400,1500][680,1600]" />
+        <node text="Close" content-desc="" resource-id="" clickable="true" bounds="[400,1500][680,1600]" />
+        <node text="" content-desc="Home" resource-id="app.snoop:id/home_nav_graph" clickable="true" bounds="[0,2190][216,2337]" />
+      </hierarchy>
+    `;
+    const promoOverHomeXml = `
+      <hierarchy rotation="0">
+        <node text="ACT NOW! I think your Example Insurance car insurance policy ends TODAY" content-desc="" resource-id="" clickable="false" bounds="[120,580][960,760]" />
+        <node text="Compare prices" content-desc="" resource-id="" clickable="true" bounds="[160,1500][920,1620]" />
+        <node text="" content-desc="" resource-id="" class="android.view.View" clickable="true" bounds="[380,1680][700,1780]" />
+        <node text="Skip" content-desc="" resource-id="" class="android.widget.TextView" clickable="false" bounds="[490,1705][590,1755]" />
         <node text="" content-desc="Home" resource-id="app.snoop:id/home_nav_graph" clickable="true" bounds="[0,2190][216,2337]" />
       </hierarchy>
     `;
     const listXml = `
       <hierarchy rotation="0">
+        <node text="All Transactions" content-desc="" resource-id="app.snoop:id/account_transaction_provider_title" clickable="false" bounds="[84,118][753,195]" />
         <node text="Oct" content-desc="" resource-id="app.snoop:id/item_picker_list_item" clickable="true" bounds="[240,620][360,680]" />
         <node text="Skip" content-desc="" resource-id="" clickable="true" bounds="[400,1500][680,1600]" />
       </hierarchy>
@@ -239,11 +250,39 @@ describe('Snoop sync queue & UIAutomator utilities', () => {
 
     const skipBtn = findDismissibleOverlayButton(parseAdbUiNodes(promoXml));
     expect(skipBtn?.text).toBe('Skip');
-    expect(findDismissibleOverlayButton(parseAdbUiNodes(homeXml))).toBeNull();
+
+    const promoSkip = findDismissibleOverlayButton(parseAdbUiNodes(promoOverHomeXml));
+    expect(promoSkip?.text).toBe('Skip');
+    expect(promoSkip?.bounds.cx).toBe(540);
+    expect(promoSkip?.bounds.cy).toBe(1730);
+
+    expect(findDismissibleOverlayButton(parseAdbUiNodes(homeWithCloseXml))).toBeNull();
     expect(findDismissibleOverlayButton(parseAdbUiNodes(listXml))).toBeNull();
     expect(findDismissibleOverlayButton(parseAdbUiNodes(detailXml))).toBeNull();
     expect(findDismissibleOverlayButton(parseAdbUiNodes(pickerXml))).toBeNull();
     expect(findDismissibleOverlayButton(parseAdbUiNodes(pinXml))).toBeNull();
+  });
+
+  it('detects stale Snoop session error screens', () => {
+    const loadErrXml = `
+      <hierarchy rotation="0">
+        <node text="Sorry, I couldn't load this screen" content-desc="" resource-id="" clickable="false" bounds="[120,1000][960,1100]" />
+        <node text="Retry" content-desc="" resource-id="app.snoop:id/retry_button" clickable="true" bounds="[335,1314][745,1440]" />
+      </hierarchy>
+    `;
+    const cantDoXml = `
+      <hierarchy rotation="0">
+        <node text="Sorry, I can't do this." content-desc="" resource-id="" clickable="false" bounds="[120,1000][960,1100]" />
+      </hierarchy>
+    `;
+    const normalXml = `
+      <hierarchy rotation="0">
+        <node text="All Transactions" content-desc="" resource-id="app.snoop:id/account_transaction_provider_title" clickable="false" bounds="[84,118][753,195]" />
+      </hierarchy>
+    `;
+    expect(isSnoopSessionErrorScreen(parseAdbUiNodes(loadErrXml))).toBe(true);
+    expect(isSnoopSessionErrorScreen(parseAdbUiNodes(cantDoXml))).toBe(true);
+    expect(isSnoopSessionErrorScreen(parseAdbUiNodes(normalXml))).toBe(false);
   });
 
   it('extracts day numbers from visible Snoop date headers and ignores Pending', () => {

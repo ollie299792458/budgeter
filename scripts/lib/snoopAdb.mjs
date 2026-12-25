@@ -660,16 +660,9 @@ export function isPinScreen(nodes) {
 export function findDismissibleOverlayButton(nodes) {
   if (!Array.isArray(nodes) || nodes.length === 0) return null;
 
-  const hasBottomNav = nodes.some(
-    (n) =>
-      n.resourceId.includes('home_nav_graph') ||
-      n.resourceId.includes('spend_analysis_nav_graph') ||
-      n.resourceId.includes('navigation_bar_item'),
-  );
-  if (hasBottomNav) return null;
-
   if (isPinScreen(nodes)) return null;
-  if (extractMonthPills(nodes).length > 0) return null;
+  if (isAllTransactionsScreen(nodes)) return null;
+  if (isTransactionSearchScreen(nodes)) return null;
 
   const isDetailView = nodes.some(
     (n) =>
@@ -679,28 +672,91 @@ export function findDismissibleOverlayButton(nodes) {
   );
   if (isDetailView) return null;
 
-  const hasCategorySheet = nodes.some((n) =>
-    /choose a category/i.test(n.text || n.contentDesc),
+  const hasSheetOrDialog = nodes.some((n) =>
+    /choose a category|recategorise transactions|are you sure you want to recategorise/i.test(
+      n.text || n.contentDesc,
+    ),
   );
-  if (hasCategorySheet) return null;
+  if (hasSheetOrDialog) return null;
 
-  return findAnyMatchingNode(
-    nodes,
-    ['Skip', 'Not now', 'Maybe later', 'No thanks', 'Dismiss', 'Close', 'Got it'],
+  const { maxX, maxY } = getScreenExtent(nodes);
+  const contentNodes = nodes.filter((n) => !isBottomNavNode(n, maxY));
+
+  // Unambiguous promo/interstitial labels can appear in modal cards floating over Home
+  // while Home's bottom navigation bar remains visible behind the scrim.
+  const modalBtn = findAnyMatchingNode(
+    contentNodes,
+    ['Skip', 'Not now', 'Maybe later', 'No thanks', 'Dismiss'],
     { exact: true },
   );
+  if (modalBtn) {
+    return resolveClickableParent(nodes, modalBtn, maxX * 0.9);
+  }
+
+  const hasBottomNav = nodes.some(
+    (n) =>
+      n.resourceId.includes('home_nav_graph') ||
+      n.resourceId.includes('spend_analysis_nav_graph') ||
+      n.resourceId.includes('navigation_bar_item'),
+  );
+  if (hasBottomNav) return null;
+  if (extractMonthPills(nodes, maxY).length > 0) return null;
+
+  const genericBtn = findAnyMatchingNode(contentNodes, ['Close', 'Got it'], { exact: true });
+  return genericBtn ? resolveClickableParent(nodes, genericBtn, maxX * 0.9) : null;
 }
 
-async function dismissSnoopOverlays(adbPath, serial, initialNodes, maxAttempts = 2) {
+async function dismissSnoopOverlays(adbPath, serial, initialNodes, maxAttempts = 3) {
   let nodes = initialNodes;
   for (let i = 0; i < maxAttempts; i++) {
     const btn = findDismissibleOverlayButton(nodes);
     if (!btn) break;
     await tap(adbPath, serial, btn.bounds.cx, btn.bounds.cy);
-    await sleep(900);
+    await sleep(800);
     nodes = await dumpUiXml(adbPath, serial);
   }
   return nodes;
+}
+
+export function isSnoopSessionErrorScreen(nodes) {
+  if (!Array.isArray(nodes) || nodes.length === 0) return false;
+  return nodes.some((n) =>
+    /sorry,\s*i\s*couldn't\s*load\s*this\s*screen|sorry,\s*i\s*can't\s*do\s*this/i.test(
+      n.text || n.contentDesc,
+    ),
+  );
+}
+
+/**
+ * Force-stops and relaunches Snoop to recover from stale QuickBoot / expired sessions,
+ * unlocking with the configured `.env.local` PIN.
+ */
+export async function restartSnoopSession(adbPath, serial, pin = '', options = {}) {
+  const cleanPin = String(pin ?? '').replace(/\D/g, '');
+  if (cleanPin.length < 4) {
+    return {
+      ok: false,
+      stage: 'locked',
+      message: 'Cannot auto-restart Snoop without SNOOP_PIN in .env.local.',
+      serial,
+      nodes: [],
+      screenshotBase64: null,
+    };
+  }
+
+  try {
+    await runAdb(adbPath, ['-s', serial, 'shell', 'am', 'force-stop', SNOOP_PACKAGE], {
+      timeoutMs: 8000,
+    });
+  } catch {
+    // continue to relaunch attempt
+  }
+  await sleep(900);
+
+  return launchSnoop(adbPath, serial, cleanPin, {
+    ...options,
+    autoStartEmulator: false,
+  });
 }
 
 export async function unlockSnoopWithPin(adbPath, serial, pin, nodes) {
@@ -747,8 +803,13 @@ export async function unlockSnoopWithPin(adbPath, serial, pin, nodes) {
     });
   }
 
-  await sleep(2200);
-  return dumpUiXml(adbPath, serial);
+  const afterPin = await waitForCondition(
+    adbPath,
+    serial,
+    (list) => !isPinScreen(list) && list.length > 5,
+    { initialMs: 1400, intervalMs: 450, maxAttempts: 8 },
+  );
+  return afterPin.nodes;
 }
 
 /**
@@ -823,7 +884,19 @@ export async function launchSnoop(adbPath, serial, pin = '', options = {}) {
     await sleep(2400);
   }
 
-  let nodes = await dumpUiXml(adbPath, activeSerial);
+  const readyScreen = await waitForCondition(
+    adbPath,
+    activeSerial,
+    (list) => {
+      if (isPinScreen(list)) return true;
+      if (findDismissibleOverlayButton(list)) return true;
+      if (isAllTransactionsScreen(list) || isTransactionSearchScreen(list)) return true;
+      if (list.some((n) => n.resourceId.includes('home_nav_graph'))) return true;
+      return false;
+    },
+    { initialMs: 600, intervalMs: 500, maxAttempts: 12 },
+  );
+  let nodes = readyScreen.nodes;
   if (isPinScreen(nodes)) {
     const cleanPin = String(pin ?? '').replace(/\D/g, '');
     if (cleanPin.length >= 4) {
@@ -1572,9 +1645,9 @@ async function searchTransactionInSnoop(adbPath, serial, job, initialNodes = nul
     return dumpUiXml(adbPath, serial);
   };
 
-  if (nodes.some((n) => /couldn't load this screen/i.test(n.text || n.contentDesc))) {
+  if (isSnoopSessionErrorScreen(nodes)) {
     nodes = await exitSearch();
-    return { ok: false, rowNode: null, nodes };
+    return { ok: false, rowNode: null, nodes, sessionError: true };
   }
 
   const { maxX, maxY } = getScreenExtent(nodes);
@@ -1669,9 +1742,29 @@ export async function prepareSnoopJob(
   let monthLabel = job.sampleDate ? job.sampleDate.slice(0, 7) : '';
 
   // Primary fast path: use Snoop's Transaction Search first
+  const cleanPin = String(pin ?? '').replace(/\D/g, '');
   let rowNode = null;
   const searchRes = await searchTransactionInSnoop(adbPath, activeSerial, job, nodes);
   nodes = searchRes.nodes;
+  if (searchRes.sessionError && !options._sessionRecovered && cleanPin.length >= 4) {
+    const restarted = await restartSnoopSession(adbPath, activeSerial, cleanPin, options);
+    if (restarted.ok) {
+      return prepareSnoopJob(adbPath, restarted.serial || activeSerial, job, mode, cleanPin, {
+        ...options,
+        skipLaunchCheck: true,
+        _sessionRecovered: true,
+      });
+    }
+    return {
+      ok: false,
+      stage: restarted.stage,
+      message: restarted.message,
+      serial: restarted.serial || activeSerial,
+      targetNode: null,
+      screenshotBase64: restarted.screenshotBase64,
+      visibleLabels: extractVisibleLabels(restarted.nodes),
+    };
+  }
   if (searchRes.ok && searchRes.rowNode) {
     rowNode = searchRes.rowNode;
   }
@@ -1843,7 +1936,27 @@ export async function prepareSnoopJob(
     await sleep(1800);
     nodes = await dumpUiXml(adbPath, activeSerial);
   }
-  if (findRetryBtn(nodes)) {
+  if (isSnoopSessionErrorScreen(nodes) || findRetryBtn(nodes)) {
+    if (!options._sessionRecovered && cleanPin.length >= 4) {
+      const restarted = await restartSnoopSession(adbPath, activeSerial, cleanPin, options);
+      if (restarted.ok) {
+        return prepareSnoopJob(adbPath, restarted.serial || activeSerial, job, mode, cleanPin, {
+          ...options,
+          skipLaunchCheck: true,
+          _sessionRecovered: true,
+        });
+      }
+      return {
+        ok: false,
+        stage: restarted.stage,
+        message: restarted.message,
+        serial: restarted.serial || activeSerial,
+        targetNode: null,
+        screenshotBase64: restarted.screenshotBase64,
+        visibleLabels: extractVisibleLabels(restarted.nodes),
+      };
+    }
+
     const screenshotBase64 = await captureScreenshotBase64(adbPath, activeSerial);
     return {
       ok: false,

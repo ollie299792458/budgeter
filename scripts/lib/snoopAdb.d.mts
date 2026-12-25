@@ -46,7 +46,22 @@ export function ensureEmulatorRunning(
 export function listDevices(adbPath: string): Promise<AdbDevice[]>;
 export function getForegroundPackage(adbPath: string, serial: string): Promise<string>;
 export function isPinScreen(nodes: AdbUiNode[]): boolean;
+export function isSnoopSessionErrorScreen(nodes: AdbUiNode[]): boolean;
 export function findDismissibleOverlayButton(nodes: AdbUiNode[]): AdbUiNode | null;
+export function restartSnoopSession(
+  adbPath: string,
+  serial: string,
+  pin?: string,
+  options?: { avdName?: string; autoStartEmulator?: boolean },
+): Promise<{
+  ok: boolean;
+  stage: string;
+  message: string;
+  serial?: string;
+  emulatorStarted?: boolean;
+  nodes: AdbUiNode[];
+  screenshotBase64: string | null;
+}>;
 export function launchSnoop(
   adbPath: string,
   serial: string,
@@ -89,6 +104,7 @@ export interface PrepareJobOptions {
   autoStartEmulator?: boolean;
   skipLaunchCheck?: boolean;
   skipScreenshot?: boolean;
+  _sessionRecovered?: boolean;
 }
 
 export interface ConfirmJobOptions {
