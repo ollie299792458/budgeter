@@ -308,7 +308,7 @@ describe('Snoop sync queue & UIAutomator utilities', () => {
     expect(findTransactionRowNode(nodes, 'Acme Swim', -24.79, 'BA Amex', 250, 2400)).toBeNull();
   });
 
-  it('builds clean Snoop search queries by stripping payment aggregator prefixes', () => {
+  it('builds clean Snoop search queries by stripping payment aggregator prefixes and parentheticals', () => {
     expect(buildSnoopSearchQuery('SP Acme Swim Store Southampton')).toBe(
       'Acme Swim Store',
     );
@@ -317,6 +317,27 @@ describe('Snoop sync queue & UIAutomator utilities', () => {
     expect(buildSnoopSearchQuery('Zettle *Metro Services London')).toBe(
       'Metro Services London',
     );
+    expect(buildSnoopSearchQuery('Green Co-op (Unit 4&5)')).toBe('Green Co-op');
+    expect(buildSnoopSearchQuery('Jane Doe (Jane Doe)')).toBe('Jane Doe');
+    expect(buildSnoopSearchQuery('(Unit 4&5)')).toBe('Unit 4 5');
+  });
+
+  it('extracts previous-year month pills with optional year suffixes and unlabeled labels', () => {
+    const yearPillXml = `
+      <hierarchy rotation="0">
+        <node text="Nov 25" content-desc="" resource-id="app.snoop:id/item_picker_list_item" clickable="true" bounds="[0,580][194,664]" />
+        <node text="Dec '25" content-desc="" resource-id="app.snoop:id/item_picker_list_item" clickable="true" bounds="[194,580][425,664]" />
+        <node text="Dec 2025" content-desc="" resource-id="app.snoop:id/item_picker_list_item" clickable="true" bounds="[425,580][656,664]" />
+        <node text="Dec" content-desc="" resource-id="app.snoop:id/item_picker_list_item" clickable="true" bounds="[656,580][887,664]" />
+      </hierarchy>
+    `;
+    const pills = extractMonthPills(parseAdbUiNodes(yearPillXml), 2400);
+    expect(pills.map((p) => ({ label: p.label, monthIndex: p.monthIndex, yearHint: p.yearHint }))).toEqual([
+      { label: 'Nov 25', monthIndex: 11, yearHint: 2025 },
+      { label: "Dec '25", monthIndex: 12, yearHint: 2025 },
+      { label: 'Dec 2025', monthIndex: 12, yearHint: 2025 },
+      { label: 'Dec', monthIndex: 12, yearHint: null },
+    ]);
   });
 
   it('matches Snoop Recategorise transactions prompt buttons including All N transactions', () => {

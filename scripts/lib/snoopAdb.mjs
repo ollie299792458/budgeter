@@ -1155,11 +1155,15 @@ export function extractVisibleDayNumbers(nodes) {
 }
 
 export function buildSnoopSearchQuery(merchant) {
-  let cleaned = String(merchant ?? '').trim();
-  if (!cleaned) return '';
+  const raw = String(merchant ?? '').trim();
+  if (!raw) return '';
+  let cleaned = raw.replace(/\([^)]*\)/g, ' ').trim();
+  if (!cleaned) {
+    cleaned = raw.replace(/[()]+/g, ' ').trim();
+  }
   cleaned = cleaned
     .replace(/^(?:sp\s+|dojo\s*\*+\s*|zettle\s*\*+\s*|crv\s*\*+\s*|sumup\s*\*+\s*|sq\s*\*+\s*|paypal\s*\*+\s*)+/i, '')
-    .replace(/[*|/\\]+/g, ' ')
+    .replace(/[\\'"`$;&|<>()*?!{}[\]/]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   const words = cleaned.split(' ').filter(Boolean);
@@ -1398,12 +1402,27 @@ async function selectMonthInSnoop(adbPath, serial, sampleDate, initialNodes = nu
   }
 
   // Track inferred year across unlabeled month pills when stepping past Jan <-> Dec
+  const now = new Date();
+  const nowMonth = now.getMonth() + 1;
   const initialActiveIdx = findActiveMonthPillIndex(pills, maxX);
-  let inferredActiveYear =
-    pills[initialActiveIdx]?.yearHint ?? new Date().getFullYear();
-  let prevActiveMonth = pills[initialActiveIdx]?.monthIndex ?? targetMonth;
+  const initialActivePill = pills[initialActiveIdx];
+  let inferredActiveYear = initialActivePill?.yearHint ?? now.getFullYear();
+  if (
+    initialActivePill &&
+    initialActivePill.yearHint === null &&
+    initialActivePill.monthIndex > nowMonth + 1
+  ) {
+    inferredActiveYear -= 1;
+  }
+  let prevActiveMonth = initialActivePill?.monthIndex ?? targetMonth;
+  const initialActiveYM = inferredActiveYear * 12 + prevActiveMonth;
+  const initialDeltaMonths = targetYM - initialActiveYM;
+  const maxRounds = Math.max(12, Math.min(26, Math.abs(initialDeltaMonths) + 6));
+  let prevPillsSig = '';
+  let prevDirection = 0;
+  let stagnantRounds = 0;
 
-  for (let round = 0; round < 8; round++) {
+  for (let round = 0; round < maxRounds; round++) {
     const activeIdx = findActiveMonthPillIndex(pills, maxX);
     const activePill = pills[activeIdx];
     if (!activePill) break;
@@ -1426,6 +1445,25 @@ async function selectMonthInSnoop(adbPath, serial, sampleDate, initialNodes = nu
     if (deltaMonths === 0) {
       return { ok: true, nodes, monthLabel: activePill.label };
     }
+
+    const direction = deltaMonths < 0 ? -1 : 1;
+    const pillsSig = `${activePill.label}|${pills.map((p) => p.label).join(',')}`;
+    if (round > 0 && direction === prevDirection && pillsSig === prevPillsSig) {
+      stagnantRounds += 1;
+      if (stagnantRounds >= 2) {
+        const boundaryLabels = pills.map((p) => p.label).join(', ');
+        return {
+          ok: false,
+          stage: 'month',
+          message: `Could not reach month ${sampleDate.slice(0, 7)} in Snoop's month bar (carousel stalled at [${boundaryLabels}]). Select it manually in the emulator and retry.`,
+          nodes,
+        };
+      }
+    } else {
+      stagnantRounds = 0;
+    }
+    prevPillsSig = pillsSig;
+    prevDirection = direction;
 
     // Only tap a pill directly if it is immediately adjacent (1 step over);
     // tapping 2+ pills away at edge-clipped coordinates does not scroll Snoop's carousel reliably.
@@ -1450,7 +1488,7 @@ async function selectMonthInSnoop(adbPath, serial, sampleDate, initialNodes = nu
       );
     } else {
       const barY = activePill.node.bounds.cy;
-      const steps = Math.min(Math.abs(deltaMonths), 3);
+      const steps = Math.min(Math.abs(deltaMonths), 2);
 
       if (deltaMonths < 0) {
         // Older month: step patiently left toward target (1 pill over)
@@ -1801,18 +1839,30 @@ export async function prepareSnoopJob(
         ? Number(job.sampleDate.slice(8, 10))
         : null;
 
+    const fallbackQuery = buildSnoopSearchQuery(job.merchant);
     let prevLabelsSig = '';
     let sameScreenCount = 0;
 
     for (let scrollAttempt = 0; scrollAttempt < 18; scrollAttempt++) {
-      rowNode = findTransactionRowNode(
-        nodes,
-        job.merchant,
-        job.sampleAmount,
-        job.accountName,
-        listMinY,
-        maxY,
-      );
+      rowNode =
+        findTransactionRowNode(
+          nodes,
+          job.merchant,
+          job.sampleAmount,
+          job.accountName,
+          listMinY,
+          maxY,
+        ) ??
+        (fallbackQuery && fallbackQuery.toLowerCase() !== String(job.merchant ?? '').trim().toLowerCase()
+          ? findTransactionRowNode(
+              nodes,
+              fallbackQuery,
+              job.sampleAmount,
+              job.accountName,
+              listMinY,
+              maxY,
+            )
+          : null);
       if (rowNode) break;
 
       const sig = extractVisibleLabels(nodes, 20).join('|');
