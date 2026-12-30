@@ -1,6 +1,8 @@
-# Data files (CSV)
+# Data files (CSV & sync queues)
 *.csv
 *.CSV
+snoop-sync-queue*.json
+*.progress.json
 
 # Node / Web App
 node_modules/

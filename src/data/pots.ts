@@ -6,10 +6,19 @@ const KNOWN_NAMED_MONZO_POTS = new Set([
   'emergency fund',
   'rainy day',
   'holidays',
-  'round ups',
   'flex balance',
-  'other pot',
+  'round ups',
 ]);
+
+const envPotNames = (
+  import.meta as { env?: Record<string, string | undefined> }
+).env?.VITE_MONZO_POT_NAMES;
+if (envPotNames) {
+  for (const name of envPotNames.split(',')) {
+    const trimmed = name.trim().toLowerCase();
+    if (trimmed) KNOWN_NAMED_MONZO_POTS.add(trimmed);
+  }
+}
 
 export interface PotMonthlyFlow {
   yearMonth: string;

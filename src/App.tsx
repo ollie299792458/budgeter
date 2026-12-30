@@ -78,12 +78,9 @@ const OVERRIDES_STORAGE_KEY = 'budgeter.categoryOverrides.v1';
 const POT_ALIASES_STORAGE_KEY = 'budgeter.potAliases.v1';
 const SNOOP_SYNC_META_KEY = 'budgeter.snoopSyncMeta.v1';
 const ADB_PATH_STORAGE_KEY = 'budgeter.adbPath.v1';
-const DEFAULT_ADB_PATH =
-  '/mnt/c/Users/<username>/AppData/Local/Android/Sdk/platform-tools/adb.exe';
+const DEFAULT_ADB_PATH = '';
 
-const DEFAULT_POT_ALIASES: Record<string, string> = {
-  pot_0000000000000000000001: 'Bills Pot (pre-Mar 2026)',
-};
+const DEFAULT_POT_ALIASES: Record<string, string> = {};
 
 export function App() {
   const [rawTransactions, setRawTransactions] = useState<Transaction[]>([]);

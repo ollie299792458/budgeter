@@ -8,11 +8,39 @@ const execFileAsync = promisify(execFile);
 
 export const SNOOP_PACKAGE = 'app.snoop';
 
-export const DEFAULT_WINDOWS_ADB =
-  '/mnt/c/Users/<username>/AppData/Local/Android/Sdk/platform-tools/adb.exe';
+function detectWslWindowsPath(relativeSubpath) {
+  const usersRoot = '/mnt/c/Users';
+  const ignored = new Set(['Public', 'Default', 'Default User', 'All Users']);
+  try {
+    if (!fs.existsSync(usersRoot)) return '';
+    const candidates = [];
+    for (const name of [process.env.WINDOWS_USER, process.env.USER]) {
+      if (name && !ignored.has(name) && !candidates.includes(name)) {
+        candidates.push(name);
+      }
+    }
+    for (const entry of fs.readdirSync(usersRoot, { withFileTypes: true })) {
+      if (entry.isDirectory() && !ignored.has(entry.name) && !candidates.includes(entry.name)) {
+        candidates.push(entry.name);
+      }
+    }
+    for (const user of candidates) {
+      const candidate = path.join(usersRoot, user, relativeSubpath);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  } catch {
+    // ignore filesystem errors on non-WSL hosts
+  }
+  return '';
+}
 
-export const DEFAULT_WINDOWS_EMULATOR =
-  '/mnt/c/Users/<username>/AppData/Local/Android/Sdk/emulator/emulator.exe';
+export const DEFAULT_WINDOWS_ADB = detectWslWindowsPath(
+  'AppData/Local/Android/Sdk/platform-tools/adb.exe',
+);
+
+export const DEFAULT_WINDOWS_EMULATOR = detectWslWindowsPath(
+  'AppData/Local/Android/Sdk/emulator/emulator.exe',
+);
 
 const XML_ENTITY_MAP = {
   '&amp;': '&',
@@ -113,7 +141,7 @@ export function resolveAdbBinary(customPath) {
   if (process.env.ADB_PATH && process.env.ADB_PATH.trim()) {
     return process.env.ADB_PATH.trim();
   }
-  if (fs.existsSync(DEFAULT_WINDOWS_ADB)) {
+  if (DEFAULT_WINDOWS_ADB && fs.existsSync(DEFAULT_WINDOWS_ADB)) {
     return DEFAULT_WINDOWS_ADB;
   }
   return 'adb';
@@ -137,7 +165,7 @@ export function resolveEmulatorBinary(customAdbPath) {
     if (fs.existsSync(sibling)) return sibling;
   }
 
-  if (fs.existsSync(DEFAULT_WINDOWS_EMULATOR)) {
+  if (DEFAULT_WINDOWS_EMULATOR && fs.existsSync(DEFAULT_WINDOWS_EMULATOR)) {
     return DEFAULT_WINDOWS_EMULATOR;
   }
   return 'emulator';
@@ -151,8 +179,8 @@ function resolveAvdDirectory(customAdbPath) {
     const candidate = path.join(winUserMatch[1], '.android', 'avd');
     if (fs.existsSync(candidate)) return candidate;
   }
-  const defaultWinAvd = '/mnt/c/Users/<username>/.android/avd';
-  if (fs.existsSync(defaultWinAvd)) return defaultWinAvd;
+  const defaultWinAvd = detectWslWindowsPath('.android/avd');
+  if (defaultWinAvd) return defaultWinAvd;
   if (process.env.HOME) {
     const linuxAvd = path.join(process.env.HOME, '.android', 'avd');
     if (fs.existsSync(linuxAvd)) return linuxAvd;

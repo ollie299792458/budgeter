@@ -1,6 +1,6 @@
 # AGENTS.md — Budgeter Project Context & Learnings
 
-Guidance for AI coding agents working in `the Budgeter repository`.
+Guidance for AI coding agents working in the Budgeter repository.
 
 ## 1. Architecture & Privacy Boundaries
 - **Stack**: Client-side TypeScript + React 18 + Vite 5 + Tailwind CSS + Apache ECharts + TanStack Table/Virtual + PapaParse.
@@ -20,7 +20,7 @@ Guidance for AI coding agents working in `the Budgeter repository`.
 - **Blank merchants**: `Merchant Name` can be empty; `src/data/parser.ts` falls back to normalized `Description`.
 - **`Internal Transfers` & `Pending`**: ~24% of rows are `Internal Transfers`; exclude transfers and `Pending` rows by default when computing spend/income KPIs.
 - **Monzo Pots (`src/data/pots.ts`)**:
-  - Pre-March 2026 pot transfers use raw IDs (e.g. `pot_0000000000000000000001` = legacy Bills pot); March 2026+ uses named pots (`Bills`, `Savings`, `Emergency Fund`, `Rainy Day`, etc.).
+  - Pre-March 2026 pot transfers use raw IDs (e.g. `pot_0000000000000000000001` = legacy Bills pot); March 2026+ uses named pots (`Bills`, `Savings`, etc.; add personal pot names via `VITE_MONZO_POT_NAMES` in `.env.local`).
   - Snoop sometimes mislabels pot withdrawals as `Income` or `Finances`. `filterTransactions()` shields `tx.isMonzoPot` whenever `excludeTransfers` is enabled so pot shuffling never inflates income/savings rate, and `CategoryFixerPanel` flags them as `100%` `Internal Transfers` fixes.
 - **Granular time ranges (`src/data/analytics.ts`)**: Supports `1W`, `2W`, `1M`, `MTD`, `3M`, `6M`, `12M`, `All`, specific years, and custom ranges; Cashflow Pulse auto-switches between Day (`<=45d`, including `£0` no-spend days), Week (`<=190d`), and Month buckets.
 
