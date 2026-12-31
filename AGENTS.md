@@ -7,7 +7,12 @@ Guidance for AI coding agents working in the Budgeter repository.
 - **Dev-only server middleware (`vite.config.ts`)**: Serves `data/transactions.csv` via `/api/local-csv`, proxies Gemini category suggestions via `/api/gemini-suggest`, and bridges to Windows `adb.exe` via `/api/adb/*`. Keep Node-only imports (`node:child_process`, `scripts/lib/snoopAdb.mjs`) strictly inside `vite.config.ts` and `scripts/` — never import them from `src/` so `vite build` remains browser-clean.
 - **Sensitive files (never commit)**:
   - `data/transactions.csv` (`*.csv`, `*.CSV` in `.gitignore`)
-  - `.env.local` (`*.local` in `.gitignore`, holds `GEMINI_API_KEY` and optional `SNOOP_PIN`)
+  - `.env.local` (`*.local` in `.gitignore`, holds `GEMINI_API_KEY`, optional `SNOOP_PIN`, and optional `VITE_MONZO_POT_NAMES`)
+  - `snoop-sync-queue*.json` and `*.progress.json` (in `.gitignore`, exported Snoop queues contain real merchants and amounts)
+- **Public-repo hygiene (never commit personal data)**:
+  - Never hardcode personal Monzo pot names or real `pot_*` IDs in `src/` or tests; keep generic defaults in `src/data/pots.ts`, load personal pot names via `VITE_MONZO_POT_NAMES` in `.env.local`, and keep `DEFAULT_POT_ALIASES` empty in `src/App.tsx`.
+  - Never copy real people's names, real merchants/locations, or live emulator/CSV transaction snippets into unit tests (`*.test.ts`) or docs — always use synthetic placeholders (e.g. `Jane Doe`, `Acme Services Ltd`, `pot_0000000000000000000001`).
+  - Never hardcode local Windows usernames or `/mnt/c/Users/<real-user>/...` paths — rely on `detectWslWindowsPath()` in `scripts/lib/snoopAdb.mjs`, `DEFAULT_ADB_PATH = ''` in `src/App.tsx`, and `<username>` placeholders in UI/docs.
 - **`.gitignore` gotcha**: Anchor Python `lib/` / `lib64/` rules to `/lib/` and `/lib64/` so subdirectories like `scripts/lib/` are tracked cleanly.
 
 ## 2. WSL2 + Windows Environment Quirks
